@@ -73,6 +73,16 @@
 #                     it's insecure; fail if any advisory remains.
 #     --no-canary     Skip the canary.
 #     -D, --dry-run   Show what would change.
+#   pr [base|template]
+#                     Push the working branch (eservices/prepare-prodNN) of
+#                     the base (the default) or the template and open its PR
+#                     into prodNN, or push to the PR already open. It must
+#                     contain prodNN (run sync first). Never force-pushes.
+#     --title TITLE   The PR's title (default: the commit's subject; needed
+#                     for several commits). A period is added if missing.
+#     --watch         Wait for the required check (build-and-push or canary)
+#                     and say whether the PR is ready to merge.
+#     -D, --dry-run   Show what pr would do.
 #   help              Show this help.
 #
 # Workspace:
@@ -1729,12 +1739,141 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# pr
+
+cmd_pr() {
+  local which=base title='' watch=0 dir name slug check count subjects number url existing
+  local i state review merge out
+  while [ $# -gt 0 ]; do
+    case $1 in
+      base|template) which=$1; shift ;;
+      --title) [ $# -ge 2 ] || die "--title needs a title"; title=$2; shift 2 ;;
+      --title=*) title=${1#--title=}; shift ;;
+      --watch) watch=1; shift ;;
+      -D|--dry-run) DRY_RUN=1; shift ;;
+      -*) die "unknown pr option: $1" ;;
+      *) die "pr is for the base or the template (sites work on their release branch): not $1" ;;
+    esac
+  done
+  if [ "$which" = base ]; then
+    name=$BASE_NAME check=build-and-push
+  else
+    name=$TEMPLATE_NAME check=canary
+  fi
+  dir=$ROOT/$name slug=$OWNER/$name
+  is_checkout "$dir" || die "no $which checkout at $dir"
+
+  step "$name: $WORK_BRANCH into $RELEASE_BRANCH"
+  fetch "$dir" || die "couldn't fetch $name"
+  has_ref "$dir" "refs/heads/$WORK_BRANCH" || die "$name has no local $WORK_BRANCH"
+  if ! git -C "$dir" merge-base --is-ancestor "origin/$RELEASE_BRANCH" "$WORK_BRANCH"; then
+    die "$WORK_BRANCH is behind origin/$RELEASE_BRANCH: run scripts/boutique.sh sync first (or merge it yourself if they've diverged)"
+  fi
+  if has_ref "$dir" "origin/$WORK_BRANCH" &&
+    ! git -C "$dir" merge-base --is-ancestor "origin/$WORK_BRANCH" "$WORK_BRANCH"; then
+    die "origin/$WORK_BRANCH has commits $WORK_BRANCH doesn't: pull them first (pr never force-pushes)"
+  fi
+  count=$(git -C "$dir" rev-list --count "origin/$RELEASE_BRANCH..$WORK_BRANCH")
+  [ "$count" != 0 ] || die "$WORK_BRANCH has nothing that isn't in $RELEASE_BRANCH"
+  subjects=$(git -C "$dir" log --format=%s --reverse "origin/$RELEASE_BRANCH..$WORK_BRANCH")
+  info "$count commit(s):"
+  printf '%s\n' "$subjects" | sed 's/^/          /'
+  if [ "$(current_branch "$dir")" = "$WORK_BRANCH" ] && [ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]; then
+    warn "uncommitted changes in the working tree aren't part of the PR"
+  fi
+  if git -C "$dir" cat-file -e "$WORK_BRANCH:$FLAG_FILE" 2>/dev/null; then
+    warn "$FLAG_FILE is set: the PR's canary uses template $(git -C "$dir" show "$WORK_BRANCH:$FLAG_FILE" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' | head -n 1)"
+  fi
+
+  existing=$(gh pr list -R "$slug" --head "$WORK_BRANCH" --base "$RELEASE_BRANCH" --state open \
+    --json number,url --jq '.[0] | select(. != null) | "\(.number) \(.url)"' 2>/dev/null || true)
+  if [ -z "$existing" ]; then
+    # A title: the commit's subject, or --title for several commits. Titles
+    # end with a period.
+    if [ -z "$title" ]; then
+      [ "$count" = 1 ] || die "$count commits: give the PR a title with --title"
+      title=$subjects
+    fi
+    case $title in *.) ;; *) title="$title." ;; esac
+    info "title: $title"
+  else
+    info "PR #${existing%% *} is already open; pushing updates it"
+    [ -z "$title" ] || warn "--title ignored: the PR already has a title"
+  fi
+
+  if [ "$DRY_RUN" = 1 ]; then
+    echo
+    if [ -z "$existing" ]; then
+      echo "Dry run: would push $WORK_BRANCH and open the PR. Nothing was changed."
+    else
+      echo "Dry run: would push $WORK_BRANCH to PR #${existing%% *}. Nothing was changed."
+    fi
+    return 0
+  fi
+
+  if [ "$(git -C "$dir" rev-parse "$WORK_BRANCH")" = "$(git -C "$dir" rev-parse -q --verify "origin/$WORK_BRANCH" 2>/dev/null || true)" ]; then
+    pass "origin/$WORK_BRANCH is up to date"
+  else
+    git -C "$dir" push -q origin "refs/heads/$WORK_BRANCH:refs/heads/$WORK_BRANCH" || die "push failed"
+    pass "pushed $WORK_BRANCH"
+  fi
+  if [ -n "$existing" ]; then
+    number=${existing%% *} url=${existing#* }
+  else
+    url=$(gh pr create -R "$slug" -B "$RELEASE_BRANCH" -H "$WORK_BRANCH" -t "$title" -b "" 2>&1) ||
+      die "gh pr create failed: $url"
+    url=$(printf '%s\n' "$url" | grep -E '^https://' | tail -n 1)
+    number=${url##*/}
+    pass "opened PR #$number"
+  fi
+  info "$url"
+
+  if [ "$watch" = 1 ]; then
+    step "Checks"
+    # The check run can take a moment to appear after a push.
+    for _ in $(seq 1 24); do
+      out=$(gh pr checks "$number" -R "$slug" --json name --jq ".[] | select(.name == \"$check\") | .name" 2>/dev/null || true)
+      [ -n "$out" ] && break
+      sleep 5
+    done
+    if [ -z "$out" ]; then
+      fail "no $check check on PR #$number after 2 minutes: see $url/checks"
+    else
+      info "waiting for $check"
+      if gh pr checks "$number" -R "$slug" --watch --fail-fast -i 20 >/dev/null 2>&1; then
+        pass "$check passed"
+      else
+        fail "$check failed or was cancelled: see $url/checks"
+      fi
+    fi
+    out=$(gh pr view "$number" -R "$slug" --json mergeStateStatus,reviewDecision \
+      --jq '[.mergeStateStatus, (.reviewDecision // "")] | @tsv' 2>/dev/null || true)
+    IFS='	' read -r merge review <<<"$out"
+    case $merge in
+      CLEAN) pass "ready to merge" ;;
+      BLOCKED)
+        if [ "$review" = APPROVED ]; then info "blocked: see the PR"
+        else info "needs an approval (maintainers and administrators can merge their own once the check passes)"; fi ;;
+      *) info "merge state: ${merge:-unknown}" ;;
+    esac
+  fi
+
+  echo
+  if [ "$which" = base ]; then
+    echo "Next: approve and merge PR #$number, then: scripts/boutique.sh release --pr $number"
+  else
+    echo "Next: merge PR #$number once its canary passes, then: scripts/boutique.sh sync"
+  fi
+  [ "$nfail" = 0 ] || exit 1
+}
+
+# ---------------------------------------------------------------------------
 
 command=${1:-help}
 [ $# -gt 0 ] && shift
 case $command in
   help|-h|--help) usage; exit 0 ;;
-  doctor|status|sync|canary|bump|release|audit|update) ;;
+  doctor|status|sync|canary|bump|release|audit|update|pr) ;;
   *) usage >&2; exit 2 ;;
 esac
 

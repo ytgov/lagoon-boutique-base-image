@@ -203,6 +203,7 @@ git fails rather than prompting.
 | `boutique.sh release` | Tags the head of `prodNN` on GitHub as the next base release (the next patch by default), after checking that it isn't released yet, that it's the merge of the pull request you expect (`--pr`), and that its build passed. It lists the commits since the last release and asks before tagging, then waits for the tag build, checks the three published images and runs `sync`. It never tags a local branch. Maintainers and administrators only (see [Roles](#roles)). |
 | `boutique.sh audit [REPO...]` | Checks the `composer.lock` committed on each repository's release branch (`all` by default, the base included) against published security advisories (Composer's audit in Docker, which includes drupal.org's), and its Drupal core against drupal.org's release history (insecure or unsupported). One table, then one line per vulnerable package with the repositories that have it; `--details` lists every advisory. Exits 1 when anything is found. Changes nothing. The same check runs on the base and the template every six hours (see [Security measures](#security-measures)). |
 | `boutique.sh update [core] [PACKAGE...]` | Updates the base's `composer.lock` on its working branch (fast-forwarded to `prodNN` first): Drupal core and/or named packages, with their dependencies, in the base's DDEV project. It lists what moved, refuses major versions, audits the new lock (what it fixes and what remains), runs the canary on the template's working tree, and prints the commit command with a draft message such as "Update Drupal core to 11.4.14, Symfony and Twig for SA-CORE-2026-017, 018 and 019." With `--security` it also updates every package with an advisory (and core if it's insecure), and fails if any advisory remains. It never commits. |
+| `boutique.sh pr [base\|template]` | Pushes the working branch of the base (the default) or the template and opens its pull request into `prodNN`, titled from the commit (or `--title` for several), or pushes to the one already open. The branch must contain `prodNN` (run `sync` first); it never force-pushes. With `--watch` it waits for the required check (`build-and-push` or `canary`) and says whether the pull request is ready to merge. |
 
 Each command's options are in [boutique.sh](#boutiquesh) under
 [Script reference](#script-reference).
@@ -247,7 +248,8 @@ Work happens on a working branch, `eservices/prepare-prodNN`, merged into
 
 1. Bring the working branch up to date: `git merge --ff-only origin/prod11`.
 2. Make the change, run the canary locally, push, and open a pull request into
-   `prod11`. The `build-and-push` check (which runs the canary) must pass, and
+   `prod11` (`scripts/boutique.sh pr --watch` does the push, the pull request
+   and the wait for the check). The `build-and-push` check (which runs the canary) must pass, and
    the pull request needs an approval. Maintainers and administrators can merge
    their own pull request once the check passes, using **Merge without waiting
    for requirements to be met** (see [Roles](#roles)).
@@ -440,6 +442,7 @@ scripts/boutique.sh <command> [options]
 | `release` | Tag the head of `prodNN` on GitHub as the next base release, after checking that it isn't released yet and that its build passed; then wait for the tag build, check the published images and run `sync`. Asks before tagging. Never uses a local branch. |
 | `audit [REPO...]` | Check each REPO's `composer.lock` (`base`, `template`, a site, or `all`, the default) against published security advisories (`composer audit` in Docker, drupal.org's included), and its Drupal core against drupal.org's release history. Audits the lock committed on the release branch on origin. Exits 1 when anything is found. Changes nothing. |
 | `update [core] [PACKAGE...]` | Update the base's `composer.lock` on its working branch (fast-forwarded to `prodNN` first): Drupal core (`core`) and/or the named packages, with their dependencies, in the base's DDEV project. Lists what moved, refuses major versions, audits the new lock, checks core against drupal.org, runs the canary on the template's working tree, and prints the commit command with a draft message. Never commits. |
+| `pr [base\|template]` | Push the working branch (`eservices/prepare-prodNN`) of the base (the default) or the template and open its PR into `prodNN`, or push to the PR already open. It must contain `prodNN` (run `sync` first). Never force-pushes. |
 | `help` | Show the help. |
 
 | Command | Option | What it does |
@@ -462,6 +465,9 @@ scripts/boutique.sh <command> [options]
 | `update` | `--security` | Also update every package with an advisory, and core if it's insecure; fail if any advisory remains. |
 | `update` | `--no-canary` | Skip the canary. |
 | `update` | `-D`, `--dry-run` | Show what would change. |
+| `pr` | `--title TITLE` | The PR's title (default: the commit's subject; needed for several commits). A period is added if missing. |
+| `pr` | `--watch` | Wait for the required check (`build-and-push` or `canary`) and say whether the PR is ready to merge. |
+| `pr` | `-D`, `--dry-run` | Show what `pr` would do. |
 
 **Credentials.** GitHub API calls use the GitHub CLI's sign-in
 (`gh auth login`). git over HTTPS needs a credential helper
@@ -658,7 +664,7 @@ the [MIT License](LICENSE).
   branches has finished. Those branches still use action tags, so their
   builds would fail until they're updated from `prodNN`. The release and
   working branches are pinned, and the template already requires it.
-- **Finish `scripts/boutique.sh`:** `pr`, then `flag` (set and
+- **Finish `scripts/boutique.sh`:** `rollout`, `security`, then `flag` (set and
   clear `.github/canary-template-ref`); and run shellcheck on the scripts in
   CI (`canary.sh` has a few info-level notes to clear first).
 - **Retire the Drupal 10 line.** Once its sites have moved to `prod10` (`:10.x`)
