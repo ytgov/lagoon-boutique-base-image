@@ -1,7 +1,7 @@
 ARG CLI_IMAGE=cli
 FROM ${CLI_IMAGE} AS cli
 
-FROM uselagoon/nginx-drupal:26.11.5
+FROM uselagoon/nginx-drupal:26.11.6
 
 COPY --from=cli /app /app
 
