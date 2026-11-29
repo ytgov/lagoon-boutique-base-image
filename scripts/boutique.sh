@@ -83,6 +83,21 @@
 #     --watch         Wait for the required check (build-and-push or canary)
 #                     and say whether the PR is ready to merge.
 #     -D, --dry-run   Show what pr would do.
+#   rollout [REPO...] Bump each REPO (as for canary: the template and every
+#                     site by default) to a base release, with the canary,
+#                     then optionally commit and push: a site to its release
+#                     branch, the template through its PR (as pr does).
+#                     Prints one line per repository. Safe to rerun: with
+#                     --push, a repository already on the release but with
+#                     unpushed commits is pushed.
+#     --to VERSION    The release (default: the latest).
+#     --commit        Commit each bump (one commit for the base, one for
+#                     MariaDB).
+#     --push          Commit, then push (implies --commit).
+#     --watch         After pushing, wait for each repository's CI (the
+#                     template's PR check, a GitHub site's canary run).
+#     --no-canary     Skip the local canary.
+#     -D, --dry-run   Show what rollout would do.
 #   help              Show this help.
 #
 # Workspace:
@@ -786,6 +801,25 @@ EOF
 
 BUMP_LOG=
 
+# True if image $1 (name:tag) is published. Docker first; for a public
+# ghcr.io image, also ghcr.io's anonymous API, in case Docker holds stale
+# ghcr.io credentials (then `docker manifest inspect` gets "denied").
+image_published() {
+  local image=$1 repo tag token
+  docker manifest inspect "$image" >/dev/null 2>&1 && return 0
+  case $image in
+    ghcr.io/*:*) ;;
+    *) return 1 ;;
+  esac
+  repo=${image#ghcr.io/} tag=${repo##*:} repo=${repo%:*}
+  token=$(curl -fsS --max-time 20 "https://ghcr.io/token?scope=repository:$repo:pull" 2>/dev/null |
+    sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+  [ -n "$token" ] || return 1
+  curl -fsS -o /dev/null --max-time 20 -H "Authorization: Bearer $token" \
+    -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json' \
+    "https://ghcr.io/v2/$repo/manifests/$tag" 2>/dev/null
+}
+
 # Runs composer ARGS in DDEV project $1, with the gh token as COMPOSER_AUTH
 # for this run only (Composer reads vcs repositories through the GitHub API).
 # Prints the output with the token blanked out: DDEV echoes a failing
@@ -812,6 +846,8 @@ bump_repo() {
   local kind=$1 dir=$2 name=$3 branch=$4 version=$5
   local expected current locked tags tmp
   local base_done=0 db_have db_want db_new=''
+  # What this bump changes (or, in a dry run, would): for rollout.
+  BUMP_BASE=0 BUMP_DB=''
   step "$name"
   if ! is_checkout "$dir"; then
     fail "not checked out (run scripts/boutique.sh doctor)"
@@ -876,6 +912,7 @@ bump_repo() {
       info "already on $version"
     fi
     [ -z "$db_new" ] || info "would move docker-compose.yml's MariaDB from ${db_have##*:} to ${db_new##*:}"
+    BUMP_BASE=$((1 - base_done)) BUMP_DB=${db_new##*:}
     return 0
   fi
 
@@ -907,6 +944,7 @@ bump_repo() {
       fail "canary failed"
     fi
   fi
+  BUMP_BASE=$((1 - base_done)) BUMP_DB=${db_new##*:}
   [ "$base_done" = 1 ] || BUMPED="$BUMPED
   git -C ${dir#"$ROOT"/} add composer.lock lagoon && git -C ${dir#"$ROOT"/} commit -m \"Update the base image to $version.\""
   [ -z "$db_new" ] || BUMPED="$BUMPED
@@ -920,7 +958,7 @@ bump_base() {
   # The images must be published before the Dockerfiles point at them.
   while IFS= read -r image; do
     [ -n "$image" ] || continue
-    if ! docker manifest inspect "$image${version#v}" >/dev/null 2>&1; then
+    if ! image_published "$image${version#v}"; then
       fail "image $image${version#v} isn't published (has the $version tag build finished?)"
       return 1
     fi
@@ -995,6 +1033,20 @@ EOF
 
 RUN_CANARY=0
 BUMPED=
+BUMP_BASE=0
+BUMP_DB=
+
+# Release $1 (default: $2, the latest) as vMAJOR.x.y, checked against the
+# base's tags; dies if there's no such release.
+resolve_release() {
+  local version=${1:-$2}
+  [ -n "$version" ] || die "no v$MAJOR.x.y release in the base checkout"
+  version=v${version#v}
+  [[ $version =~ ^v$MAJOR\.[0-9]+\.[0-9]+$ ]] || die "$version isn't a v$MAJOR.x.y release (release branch $RELEASE_BRANCH)"
+  git -C "$ROOT/$BASE_NAME" rev-parse -q --verify "refs/tags/$version" >/dev/null ||
+    die "the base has no tag $version"
+  echo "$version"
+}
 
 cmd_bump() {
   local version='' targets=() latest kind name dir remote branch
@@ -1012,14 +1064,7 @@ cmd_bump() {
 
   fetch "$ROOT/$BASE_NAME" --tags || warn "couldn't fetch the base's tags; using what was last fetched"
   latest=$(latest_release)
-  if [ -z "$version" ]; then
-    version=$latest
-    [ -n "$version" ] || die "no v$MAJOR.x.y release in the base checkout"
-  fi
-  version=v${version#v}
-  [[ $version =~ ^v$MAJOR\.[0-9]+\.[0-9]+$ ]] || die "$version isn't a v$MAJOR.x.y release (release branch $RELEASE_BRANCH)"
-  git -C "$ROOT/$BASE_NAME" rev-parse -q --verify "refs/tags/$version" >/dev/null ||
-    die "the base has no tag $version"
+  version=$(resolve_release "$version" "$latest")
   [ "$DRY_RUN" = 1 ] || need_docker
 
   echo "Bumping to base $version${latest:+ (latest: $latest)}"
@@ -1197,7 +1242,7 @@ cmd_release() {
   fi
   if docker info >/dev/null 2>&1; then
     for kind in cli nginx fpm; do
-      if docker manifest inspect "ghcr.io/$slug-$kind:${next#v}" >/dev/null 2>&1; then
+      if image_published "ghcr.io/$slug-$kind:${next#v}"; then
         pass "ghcr.io/$slug-$kind:${next#v} is published"
       else
         fail "ghcr.io/$slug-$kind:${next#v} isn't published"
@@ -1868,12 +1913,244 @@ cmd_pr() {
 }
 
 # ---------------------------------------------------------------------------
+# rollout
+
+# True if checkout $2 (kind $1) has commits to push: a site's release branch
+# $3 ahead of origin, or the template's working branch ahead of prodNN.
+unpushed_commits() {
+  local kind=$1 dir=$2 branch=$3 range
+  if [ "$kind" = template ]; then
+    range=origin/$RELEASE_BRANCH..$WORK_BRANCH
+  else
+    has_ref "$dir" "origin/$branch" || return 1
+    range=origin/$branch..$branch
+  fi
+  [ "$(git -C "$dir" rev-list --count "$range" 2>/dev/null || echo 0)" != 0 ]
+}
+
+cmd_rollout() {
+  local version='' targets=() latest commit=0 push=0 watch=0 kind name dir remote branch slug
+  local before rows='' watches='' change result sha number run_id line ok ncommitted=0
+  RUN_CANARY=1
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --to) [ $# -ge 2 ] || die "--to needs a version"; version=$2; shift 2 ;;
+      --to=*) version=${1#--to=}; shift ;;
+      --commit) commit=1; shift ;;
+      --push) commit=1; push=1; shift ;;
+      --watch) watch=1; shift ;;
+      --no-canary) RUN_CANARY=0; shift ;;
+      -D|--dry-run) DRY_RUN=1; shift ;;
+      -*) die "unknown rollout option: $1" ;;
+      *) targets+=("$1"); shift ;;
+    esac
+  done
+  [ "$watch" = 0 ] || [ "$push" = 1 ] || die "--watch needs --push: there's no CI to wait for until the bumps are pushed"
+  select_children "${targets[@]+"${targets[@]}"}"
+  fetch "$ROOT/$BASE_NAME" --tags || warn "couldn't fetch the base's tags; using what was last fetched"
+  latest=$(latest_release)
+  version=$(resolve_release "$version" "$latest")
+  [ "$DRY_RUN" = 1 ] || need_docker
+
+  echo "Rolling out base $version${latest:+ (latest: $latest)}"
+  if [ "$RUN_CANARY" = 1 ]; then
+    # The canary installs the base checkout, not the tag, so they should match.
+    if [ -n "$(git -C "$ROOT/$BASE_NAME" status --porcelain -- composer.json composer.lock patches scripts/canary.sh 2>/dev/null)" ] ||
+      ! git -C "$ROOT/$BASE_NAME" diff --quiet "$version" HEAD -- composer.json composer.lock patches scripts/canary.sh 2>/dev/null; then
+      warn "the canary tests the base checkout ($(describe_base)), which differs from $version"
+    fi
+  else
+    if [ "$push" = 1 ]; then warn "--no-canary: nothing is tested before pushing"
+    elif [ "$commit" = 1 ]; then warn "--no-canary: nothing is tested before committing"; fi
+  fi
+  BUMP_LOG=$(mktemp "${TMPDIR:-/tmp}/boutique-bump.XXXXXX")
+
+  while IFS='	' read -r kind name dir remote branch <&3; do
+    before=$nfail
+    slug=$(github_slug "$remote")
+    # A site pushes its release branch, so it mustn't be behind origin.
+    if [ "$push" = 1 ] && [ "$kind" = site ] && is_checkout "$dir"; then
+      fetch "$dir" || warn "$name: fetch failed; using what was last fetched"
+      if has_ref "$dir" "origin/$branch" && ! git -C "$dir" merge-base --is-ancestor "origin/$branch" HEAD; then
+        step "$name"
+        fail "$branch is behind origin/$branch: run scripts/boutique.sh sync first"
+        rows="$rows$name	-	not bumped
+"
+        continue
+      fi
+    fi
+    bump_repo "$kind" "$dir" "$name" "$branch" "$version" </dev/null
+    if [ "$nfail" -gt "$before" ]; then
+      rows="$rows$name	-	FAILED (see above)
+"
+      continue
+    fi
+    change=
+    [ "$BUMP_BASE" = 0 ] || change=$version
+    [ -z "$BUMP_DB" ] || change="${change:+$change, }MariaDB $BUMP_DB"
+    if [ -z "$change" ]; then
+      # Already on the release; with --push, still push commits a previous
+      # run (or you) made and didn't push.
+      if [ "$push" = 1 ] && unpushed_commits "$kind" "$dir" "$branch"; then
+        change="(unpushed commits)"
+        info "on $version with unpushed commits"
+      else
+        rows="$rows$name	-	already on $version
+"
+        continue
+      fi
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+      result=bump
+      [ "$commit" = 0 ] || result="$result, commit"
+      if [ "$push" = 1 ]; then
+        if [ "$kind" = template ]; then result="$result, push and PR"; else result="$result, push"; fi
+      fi
+      rows="$rows$name	$change	would $result
+"
+      continue
+    fi
+    if [ "$commit" = 0 ]; then
+      rows="$rows$name	$change	bumped, not committed
+"
+      continue
+    fi
+    [ "$change" != "(unpushed commits)" ] || BUMP_BASE=0 BUMP_DB=
+
+    # One commit per change, as bump prints them.
+    ok=1
+    if [ "$BUMP_BASE" = 1 ]; then
+      git -C "$dir" add composer.lock lagoon &&
+        git -C "$dir" commit -q -m "Update the base image to $version." || ok=0
+    fi
+    if [ "$ok" = 1 ] && [ -n "$BUMP_DB" ]; then
+      git -C "$dir" add docker-compose.yml &&
+        git -C "$dir" commit -q -m "Update MariaDB to $BUMP_DB." || ok=0
+    fi
+    if [ "$ok" = 0 ]; then
+      fail "git commit failed"
+      rows="$rows$name	$change	FAILED to commit
+"
+      continue
+    fi
+    if [ "$change" != "(unpushed commits)" ]; then pass "committed"; ncommitted=$((ncommitted + 1)); fi
+    if [ "$push" = 0 ]; then
+      rows="$rows$name	$change	committed, not pushed
+"
+      continue
+    fi
+
+    if [ "$kind" = template ]; then
+      # The template goes through a pull request.
+      if BOUTIQUE_ROOT=$ROOT "$0" pr template </dev/null; then
+        number=$(gh pr list -R "$slug" --head "$WORK_BRANCH" --base "$RELEASE_BRANCH" --state open \
+          --json number --jq '.[0].number // empty' 2>/dev/null || true)
+        rows="$rows$name	$change	PR #${number:-?}
+"
+        [ -z "$number" ] || watches="${watches}pr	$name	$slug	$number
+"
+      else
+        fail "pr failed"
+        rows="$rows$name	$change	committed; PR FAILED
+"
+      fi
+    else
+      if git -C "$dir" push -q origin "refs/heads/$branch:refs/heads/$branch"; then
+        pass "pushed $branch"
+        sha=$(git -C "$dir" rev-parse HEAD)
+        if [ -n "$slug" ]; then
+          rows="$rows$name	$change	pushed
+"
+          watches="${watches}run	$name	$slug	$sha
+"
+        else
+          # Internal GitLab: no CI; the local canary was the test.
+          rows="$rows$name	$change	pushed (no CI; local canary only)
+"
+        fi
+      else
+        fail "git push failed"
+        rows="$rows$name	$change	committed; push FAILED
+"
+      fi
+    fi
+  done 3<<EOF
+$CHILDREN
+EOF
+
+  # Each pushed repository's CI: the template's PR check, a site's push run.
+  if [ "$watch" = 1 ] && [ -n "$watches" ]; then
+    step "CI"
+    while IFS='	' read -r kind name slug line <&3; do
+      [ -n "$name" ] || continue
+      if [ "$kind" = pr ]; then
+        run_id=
+        for _ in $(seq 1 24); do
+          run_id=$(gh pr checks "$line" -R "$slug" --json name --jq '.[] | select(.name == "canary") | .name' 2>/dev/null || true)
+          [ -n "$run_id" ] && break
+          sleep 5
+        done
+        if [ -z "$run_id" ]; then
+          fail "$name: no canary check on PR #$line after 2 minutes"
+        elif gh pr checks "$line" -R "$slug" --watch --fail-fast -i 20 >/dev/null 2>&1; then
+          pass "$name: PR #$line canary passed: merge it"
+        else
+          fail "$name: PR #$line canary failed: https://github.com/$slug/pull/$line/checks"
+        fi
+      else
+        run_id=
+        for _ in $(seq 1 24); do
+          run_id=$(gh run list -R "$slug" -w canary.yml -c "$line" -e push -L 1 --json databaseId \
+            --jq '.[0].databaseId // empty' 2>/dev/null || true)
+          [ -n "$run_id" ] && break
+          sleep 5
+        done
+        if [ -z "$run_id" ]; then
+          fail "$name: no canary run for ${line:0:7} after 2 minutes"
+        elif gh run watch "$run_id" -R "$slug" --exit-status --compact -i 20 >/dev/null 2>&1; then
+          pass "$name: canary passed"
+        else
+          fail "$name: canary failed: https://github.com/$slug/actions/runs/$run_id"
+        fi
+      fi
+    done 3<<EOF
+$watches
+EOF
+  fi
+
+  echo
+  printf '%-30s %-26s %s\n' REPOSITORY CHANGE RESULT
+  printf '%s' "$rows" | while IFS='	' read -r name change result; do
+    printf '%-30s %-26s %s\n' "$name" "$change" "$result"
+  done
+  echo
+  if [ "$DRY_RUN" = 1 ]; then
+    rm -f "$BUMP_LOG"
+    echo "Dry run: nothing was changed."
+    [ "$nfail" = 0 ] || exit 1
+    return 0
+  fi
+  if [ "$commit" = 0 ] && [ -n "$BUMPED" ]; then
+    echo "Nothing is committed. Review the changes, then commit each bump:$BUMPED"
+    echo "(or run rollout again with --push to commit and push them)"
+  elif [ "$push" = 0 ] && [ "$ncommitted" -gt 0 ]; then
+    echo "Committed, not pushed. Run rollout --push to push them (and open the template's PR)."
+  fi
+  if [ "$nfail" -gt 0 ]; then
+    echo
+    if [ -s "$BUMP_LOG" ]; then echo "$nfail problem(s); Composer output is in $BUMP_LOG"; else rm -f "$BUMP_LOG"; echo "$nfail problem(s)"; fi
+    exit 1
+  fi
+  rm -f "$BUMP_LOG"
+}
+
+# ---------------------------------------------------------------------------
 
 command=${1:-help}
 [ $# -gt 0 ] && shift
 case $command in
   help|-h|--help) usage; exit 0 ;;
-  doctor|status|sync|canary|bump|release|audit|update|pr) ;;
+  doctor|status|sync|canary|bump|release|audit|update|pr|rollout) ;;
   *) usage >&2; exit 2 ;;
 esac
 
