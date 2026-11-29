@@ -176,9 +176,10 @@ Check the canary result, then merge.
   checks reach a site with its next base update.
 
 To update by hand: `ddev composer update ytgov/lagoon-boutique-base-image -W`,
-then set the same release in `lagoon/*.dockerfile`. The site canary fails if
-the two disagree. `scripts/boutique.sh bump` does both, and checks the local
-site (see [Maintenance commands](#maintenance-commands)).
+then set the same release in `lagoon/*.dockerfile`, and the MariaDB image in
+`docker-compose.yml` to the release's. The site canary fails if the lock and
+the Dockerfiles disagree. `scripts/boutique.sh bump` does all of it, and checks
+the local site (see [Maintenance commands](#maintenance-commands)).
 
 ## Maintaining the base image
 
@@ -196,7 +197,8 @@ git fails rather than prompting.
 | `boutique.sh status` | One line per repository: current branch against GitHub, uncommitted changes, the base release it's locked to (flagged when a newer one exists or the Dockerfiles disagree), open pull requests and the latest CI run on its release branch. Notes unreleased base commits and a set `.github/canary-template-ref`. Fetches first; changes nothing else. |
 | `boutique.sh sync` | Fetches, then fast-forwards local branches that are behind: `prodNN` and `eservices/prepare-prodNN` in the base and the template (the working branch to its GitHub copy, then to `prodNN`), and each site's release branch. It never pushes, merges, rebases or switches branches, and leaves diverged branches alone. |
 | `boutique.sh canary [REPO...]` | Runs this checkout's canary (`scripts/canary.sh` in DDEV) on the working tree of the template, a site, or `all` (the default), uncommitted changes included, and lists which passed. A site's own CI tests the release in its `composer.lock` instead. |
-| `boutique.sh bump [REPO...]` | Moves the template or sites (`all` by default) to a base release (the latest by default): `composer.lock` and the `lagoon/*.dockerfile` tags, then `updb`, `cr` and `cst` in the local DDEV site. It needs the template on its working branch and each site on its release branch, with no uncommitted changes to `composer.*` or `lagoon/`, and the release's images published. It never downgrades or commits, and prints the commit commands. It can run the canary after each bump. |
+| `boutique.sh bump [REPO...]` | Moves the template or sites (`all` by default) to a base release (the latest by default): `composer.lock` and the `lagoon/*.dockerfile` tags, then `updb`, `cr` and `cst` in the local DDEV site. It needs the template on its working branch and each site on its release branch, with no uncommitted changes to `composer.*` or `lagoon/`, and the release's images published. It also sets the MariaDB image in `docker-compose.yml` to the release's, unless the repository uses another MariaDB image or a newer tag. It never downgrades or commits, and prints the commit commands (one for the base, one for MariaDB). It can run the canary after each bump. |
+| `boutique.sh release` | Tags the head of `prodNN` on GitHub as the next base release (the next patch by default), after checking that it isn't released yet, that it's the merge of the pull request you expect (`--pr`), and that its build passed. It lists the commits since the last release and asks before tagging, then waits for the tag build, checks the three published images and runs `sync`. It never tags a local branch. Maintainers and administrators only (see [Roles](#roles)). |
 
 Each command's options are in [boutique.sh](#boutiquesh) under
 [Script reference](#script-reference).
@@ -245,20 +247,31 @@ Work happens on a working branch, `eservices/prepare-prodNN`, merged into
    the pull request needs an approval. Maintainers and administrators can merge
    their own pull request once the check passes, using **Merge without waiting
    for requirements to be met** (see [Roles](#roles)).
-3. After merging, a maintainer or administrator tags the merged commit from
-   this repository:
+3. After merging, a maintainer or administrator tags the merged commit:
 
    ```bash
-   git fetch origin
-   git tag -a v11.Y.Z -m "v11.Y.Z" origin/prod11
+   scripts/boutique.sh release --pr N -D   # check what would be released
+   scripts/boutique.sh release --pr N      # tag, wait for the build, sync
+   ```
+
+   It tags `origin/prod11` (never a local branch, which may be behind) and
+   stops if that isn't pull request N's merge. Add `--minor` for a minor
+   release. By hand, the same is:
+
+   ```bash
+   git fetch origin --tags
+   sha=$(gh pr view N --json mergeCommit -q .mergeCommit.oid)
+   git rev-parse origin/prod11   # must be the same commit
+   git tag -a v11.Y.Z -m "v11.Y.Z" "$sha"
    git push origin v11.Y.Z
    ```
 
-   Wait for the tag's build, then publish release notes, including any steps
+   Once the tag's build has passed, publish release notes, including any steps
    sites need after updating:
    `gh release create v11.Y.Z --verify-tag --notes "…"`.
-4. Update the template to the new release (lock and Dockerfiles) by pull
-   request. Sites follow through Dependabot.
+4. Update the template to the new release (lock, Dockerfiles and MariaDB:
+   `scripts/boutique.sh bump template --canary`) by pull request. Sites follow
+   through Dependabot, or `bump` on their release branch.
 
 Versions follow semantic versioning: a patch release (`v11.3.1`) for updates
 and fixes, a minor release (`v11.4.0`) for added modules or other new
@@ -410,7 +423,8 @@ scripts/boutique.sh <command> [options]
 | `status` | One line per repository: current branch against GitHub, uncommitted changes, the base release it uses, open pull requests and the latest CI run on its release branch. Fetches first; changes nothing else. |
 | `sync` | Fetch, then fast-forward local branches that are behind: `prodNN` and `eservices/prepare-prodNN` in the base and the template (the working branch to origin, then to `prodNN`), and each site's release branch. Never pushes, merges, rebases or switches branches. |
 | `canary [REPO...]` | Run the base checkout's canary (`scripts/canary.sh` in DDEV) on the working tree of each REPO: `template`, a site name, or `all` (the default: the template and every site). Uncommitted changes are included. Each run replaces the previous `ytg-canary` DDEV project. |
-| `bump [REPO...]` | Move each REPO (as for `canary`) to a base release: `composer.lock` and `lagoon/*.dockerfile`, then `updb`, `cr` and `cst` in its DDEV site. The template must be on its working branch, a site on its release branch, with no uncommitted changes to `composer.*` or `lagoon/`. Never commits. |
+| `bump [REPO...]` | Move each REPO (as for `canary`) to a base release: `composer.lock` and `lagoon/*.dockerfile`, then `updb`, `cr` and `cst` in its DDEV site; and the MariaDB image in `docker-compose.yml` to the release's, unless the REPO uses another image or a newer tag. The template must be on its working branch, a site on its release branch, with no uncommitted changes to `composer.*`, `lagoon/` or (when MariaDB moves) `docker-compose.yml`. Never commits. |
+| `release` | Tag the head of `prodNN` on GitHub as the next base release, after checking that it isn't released yet and that its build passed; then wait for the tag build, check the published images and run `sync`. Asks before tagging. Never uses a local branch. |
 | `help` | Show the help. |
 
 | Command | Option | What it does |
@@ -422,6 +436,11 @@ scripts/boutique.sh <command> [options]
 | `bump` | `--to VERSION` | The release, such as `v11.3.1` (default: the latest). |
 | `bump` | `--canary` | Run the canary on each repository after bumping it. |
 | `bump` | `-D`, `--dry-run` | Show what `bump` would do. |
+| `release` | `--pr N` | Check that the head is pull request N's merge. |
+| `release` | `--minor` | The next minor version (default: the next patch). |
+| `release` | `--to VERSION` | This version instead, such as `v11.4.0`. |
+| `release` | `-y`, `--yes` | Don't ask before tagging. |
+| `release` | `-D`, `--dry-run` | Check everything; don't tag. |
 
 **Credentials.** GitHub API calls use the GitHub CLI's sign-in
 (`gh auth login`). git over HTTPS needs a credential helper
@@ -429,7 +448,8 @@ scripts/boutique.sh <command> [options]
 never prompts.
 
 **Requires** bash 3.2 or later, git and `gh`. `doctor` also checks Docker and
-DDEV; `canary` and `bump` need them.
+DDEV; `canary` and `bump` need them, and `release` uses Docker to check the
+published images.
 
 ### canary.sh
 
@@ -609,7 +629,7 @@ the [MIT License](LICENSE).
   branches has finished. Those branches still use action tags, so their
   builds would fail until they're updated from `prodNN`. The release and
   working branches are pinned, and the template already requires it.
-- **Finish `scripts/boutique.sh`:** `release` and `pr`, then `flag` (set and
+- **Finish `scripts/boutique.sh`:** `pr`, then `flag` (set and
   clear `.github/canary-template-ref`); and run shellcheck on the scripts in
   CI (`canary.sh` has a few info-level notes to clear first).
 - **Retire the Drupal 10 line.** Once its sites have moved to `prod10` (`:10.x`)
