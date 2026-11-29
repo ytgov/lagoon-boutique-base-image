@@ -17,13 +17,6 @@ jobs:
       contents: read
       packages: write
 
-    # Database for the canary site.
-    services:
-      mariadb:
-        image: uselagoon/mariadb-10.11-drupal:26.11.6
-        ports:
-          - 3306:3306
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -59,6 +52,17 @@ jobs:
           if [ "$GITHUB_REF_TYPE" = branch ] && [[ "$GITHUB_REF_NAME" =~ ^prod([0-9]+)$ ]]; then
             echo "MAJOR_TAG=${BASH_REMATCH[1]}.x" >> "$GITHUB_ENV"
           fi
+
+      # Database for the canary site: the MariaDB image in docker-compose.yml,
+      # so Dependabot's update there covers CI too. Started early; canary.sh
+      # waits until it accepts connections.
+      - name: Start canary database
+        if: env.TEMPLATE_REF != 'prod' && env.TEMPLATE_REF != 'prod10'
+        run: |
+          image=$(grep -m 1 -oE 'uselagoon/mariadb[^[:space:]"]+' docker-compose.yml)
+          [ -n "$image" ] || { echo "::error file=docker-compose.yml::No uselagoon/mariadb image found"; exit 1; }
+          echo "MariaDB image: $image"
+          docker run -d --name mariadb -p 3306:3306 "$image"
 
       # Tagging scheme (identical for the cli, nginx and fpm images):
       # - prod (Drupal 10, being phased out) keeps publishing :latest, which
