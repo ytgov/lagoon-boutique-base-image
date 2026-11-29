@@ -49,6 +49,16 @@
 #     --to VERSION    This version instead, such as v11.4.0.
 #     -y, --yes       Don't ask before tagging.
 #     -D, --dry-run   Check everything; don't tag.
+#   audit [REPO...]   Check each REPO's composer.lock (base, template, a site,
+#                     or all, the default) against published security
+#                     advisories (composer audit in Docker, drupal.org's
+#                     included), and its Drupal core against drupal.org's
+#                     release history. Audits the lock committed on the
+#                     release branch on origin. Exits 1 when anything is
+#                     found. Changes nothing.
+#     --worktree      Audit the working trees' composer.lock instead.
+#     --details       List every advisory with its link.
+#     --no-fetch      Use what was last fetched.
 #   help              Show this help.
 #
 # Workspace:
@@ -418,6 +428,7 @@ EOF
 cmd_status() {
   local do_fetch=1 notes='' latest kind name dir remote branch
   local current upstream counts ahead behind tree locked tags base prs ci slug unreleased workflow
+  local legend='' leg_origin=0 leg_star=0 leg_bang=0
   while [ $# -gt 0 ]; do
     case $1 in
       --no-fetch) do_fetch=0; shift ;;
@@ -461,6 +472,7 @@ EOF
         upstream="="
       else
         upstream="+$ahead/-$behind"
+        leg_origin=1
       fi
     fi
 
@@ -488,12 +500,14 @@ $name: $FLAG_FILE is set on $current"
       base=${locked:--}
       if [ -n "$locked" ] && [ -n "$latest" ] && [ "$locked" != "$latest" ]; then
         base="$base*"
+        leg_star=1
         notes="$notes
 $name: uses base $locked; $latest is released"
       fi
       tags=$(dockerfile_tags "$dir")
       if [ -n "$tags" ] && [ "$tags" != "${locked#v}" ]; then
         base="$base!"
+        leg_bang=1
         notes="$notes
 $name: lagoon/*.dockerfile use $(echo "$tags" | tr '\n' ' ')but composer.lock has $locked"
       fi
@@ -523,8 +537,19 @@ EOF
     echo "Notes:"
     printf '%s\n' "$notes" | sed '/^$/d; s/^/  - /'
   fi
-  echo
-  echo "ORIGIN: commits ahead (+) and behind (-) the branch on origin. BASE: * not the latest release, ! Dockerfiles disagree with composer.lock."
+  # A legend only for the markers shown above.
+  [ "$leg_origin" = 0 ] || legend="ORIGIN: commits ahead (+) and behind (-) the branch on origin."
+  if [ "$leg_star" = 1 ] || [ "$leg_bang" = 1 ]; then
+    legend="${legend:+$legend }BASE:"
+    [ "$leg_star" = 0 ] || legend="$legend * not the latest release"
+    [ "$leg_star" = 0 ] || [ "$leg_bang" = 0 ] || legend="$legend,"
+    [ "$leg_bang" = 0 ] || legend="$legend ! Dockerfiles disagree with composer.lock"
+    legend="$legend."
+  fi
+  if [ -n "$legend" ]; then
+    echo
+    echo "$legend"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1151,12 +1176,267 @@ cmd_release() {
 }
 
 # ---------------------------------------------------------------------------
+# audit
+
+AUDIT_IMAGE=composer:2.9.8
+
+# Version of package $2 in lock file $1 (packages or packages-dev).
+lock_version() {
+  [ -f "$1" ] || return 0
+  awk -v pkg="\"$2\"" '
+    $1 == "\"name\":" && $2 == pkg "," { found = 1; next }
+    found && $1 == "\"version\":" { gsub(/[",]/, "", $2); print $2; exit }
+  ' "$1"
+}
+
+# drupal.org's core release history: "supported<TAB>10.6.,11.3.,..." and
+# "release<TAB>VERSION<TAB>TERMS" lines; TERMS includes "Insecure" for a
+# release with a published security fix after it. Empty when offline.
+core_feed() {
+  curl -fsS --max-time 20 https://updates.drupal.org/release-history/drupal/current 2>/dev/null |
+    tr '>' '\n' | awk '
+      /<\/supported_branches$/ { s = $0; sub(/<\/supported_branches$/, "", s); print "supported\t" s }
+      /^<release$/ { v = ""; t = "" }
+      /<\/version$/ { v = $0; sub(/<\/version$/, "", v) }
+      /<\/value$/ { x = $0; sub(/<\/value$/, "", x); t = t (t == "" ? "" : ",") x }
+      /^<\/release$/ { print "release\t" v "\t" t }' || true
+}
+
+# One word for core version $1 against $CORE_FEED, then the latest release
+# in its minor: "ok 11.4.14", "insecure 11.4.14", "behind 11.4.15",
+# "unsupported 10.4.9", or "unknown -".
+core_state() {
+  local v=$1 minor latest terms supported
+  minor=${v%.*}
+  if [ -z "$CORE_FEED" ] || [ -z "$v" ]; then echo "unknown -"; return 0; fi
+  supported=$(printf '%s\n' "$CORE_FEED" | awk -F '\t' '$1 == "supported" { print $2 }')
+  latest=$(printf '%s\n' "$CORE_FEED" | awk -F '\t' -v m="$minor." '
+    $1 == "release" && index($2, m) == 1 && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ { print $2 }' |
+    sort -t . -k 3,3n | tail -n 1)
+  terms=$(printf '%s\n' "$CORE_FEED" | awk -F '\t' -v v="$v" '$1 == "release" && $2 == v { print $3 }')
+  case ",$supported," in
+    *",$minor.,"*) ;;
+    *) echo "unsupported ${latest:--}"; return 0 ;;
+  esac
+  case ",$terms," in
+    *,Insecure,*) echo "insecure ${latest:--}" ;;
+    *) if [ -n "$latest" ] && [ "$latest" != "$v" ]; then echo "behind $latest"; else echo "ok $v"; fi ;;
+  esac
+}
+
+# Formats `composer audit --format=json` (audit.json) against composer.lock
+# as package, version, dev?, advisory, criticality, summary, link.
+# shellcheck disable=SC2016  # PHP code, expanded by PHP
+AUDIT_PHP='<?php
+$a = json_decode(file_get_contents("audit.json"), true);
+$l = json_decode(file_get_contents("composer.lock"), true);
+if (!is_array($a)) { fwrite(STDERR, "unreadable audit output\n"); exit(2); }
+$v = []; $dev = [];
+foreach ($l["packages"] ?? [] as $p) { $v[$p["name"]] = $p["version"]; }
+foreach ($l["packages-dev"] ?? [] as $p) { $v[$p["name"]] = $p["version"]; $dev[$p["name"]] = true; }
+foreach (($a["advisories"] ?: []) as $pkg => $list) {
+  foreach ($list as $x) {
+    $t = $x["title"] ?? "";
+    if (preg_match("/ - (Highly critical|Critical|Moderately critical|Less critical|Not critical) - (.+?)(?: - SA-[A-Z]+-[0-9-]+)?$/", $t, $m)) {
+      [$crit, $what] = [$m[1], $m[2]];
+    } else {
+      [$crit, $what] = [$x["severity"] ?? "", $t];
+    }
+    echo implode("\t", [$pkg, $v[$pkg] ?? "?", isset($dev[$pkg]) ? "dev" : "", $x["advisoryId"] ?? "?",
+      $crit ?: "-", preg_replace("/\\s+/", " ", $what), $x["link"] ?? ""]), "\n";
+  }
+}
+'
+
+# Audits $2/composer.json and composer.lock (a scratch copy) in Docker; prints
+# the formatted advisories. Fails if Composer couldn't audit.
+audit_lock() {
+  local dir=$1 token auth=()
+  printf '%s' "$AUDIT_PHP" >"$dir/format.php"
+  token=$(gh auth token 2>/dev/null || true)
+  [ -z "$token" ] || auth=(-e "COMPOSER_AUTH={\"github-oauth\":{\"github.com\":\"$token\"}}")
+  docker run --rm "${auth[@]+"${auth[@]}"}" -v "$dir:/app" -w /app "$AUDIT_IMAGE" sh -c '
+    composer audit --locked --format=json --abandoned=ignore --no-interaction >audit.json 2>audit.err
+    [ -s audit.json ] || { cat audit.err >&2; exit 2; }
+    php format.php' 2>>"$AUDIT_LOG"
+}
+
+cmd_audit() {
+  local worktree=0 nofetch=0 details=0 targets=() want line kind name dir remote branch found ref
+  local work locked base state latest corecol rows='' findings='' n nrepo=0 nbad=0 out
+  local refhead='RELEASE BRANCH' core_legend=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --worktree) worktree=1; shift ;;
+      --no-fetch) nofetch=1; shift ;;
+      --details) details=1; shift ;;
+      -*) die "unknown audit option: $1" ;;
+      *) targets+=("$1"); shift ;;
+    esac
+  done
+  if ! command -v docker >/dev/null || ! docker info >/dev/null 2>&1; then
+    die "Docker isn't running: start it"
+  fi
+
+  # base, template, site names or all (the default: every repository).
+  if [ ${#targets[@]} -eq 0 ] || { [ ${#targets[@]} -eq 1 ] && [ "${targets[0]}" = all ]; }; then
+    AUDIT_REPOS=$REPOS
+  else
+    AUDIT_REPOS=
+    for want in "${targets[@]}"; do
+      [ "$want" = base ] && want=$BASE_NAME
+      [ "$want" = template ] && want=$TEMPLATE_NAME
+      found=
+      while IFS= read -r line; do
+        IFS='	' read -r kind name _ <<<"$line"
+        [ "$name" = "$want" ] && { found=$line; break; }
+      done <<EOF
+$REPOS
+EOF
+      [ -n "$found" ] || die "unknown repository $want: use base, template, all or a site in $CONF_NAME"
+      AUDIT_REPOS="${AUDIT_REPOS:+$AUDIT_REPOS
+}$found"
+    done
+  fi
+
+  CORE_FEED=$(core_feed)
+  [ -n "$CORE_FEED" ] || warn "couldn't read drupal.org's core release history; the DRUPAL CORE column is unknown"
+  AUDIT_LOG=$(mktemp "${TMPDIR:-/tmp}/boutique-audit.XXXXXX")
+  work=$(mktemp -d "${TMPDIR:-/tmp}/boutique-audit.XXXXXX")
+  if [ "$worktree" = 1 ]; then
+    echo "Auditing the working trees' composer.lock."
+  else
+    echo "Auditing composer.lock as committed on each release branch on origin."
+  fi
+
+  while IFS='	' read -r kind name dir remote branch <&3; do
+    [ -n "$name" ] || continue
+    if [ "$remote" = - ] || [ "$branch" = - ] || ! is_checkout "$dir"; then
+      rows="$rows$name	-	-	-	not checked out
+"
+      nbad=$((nbad + 1))
+      continue
+    fi
+    mkdir -p "$work/$name"
+    if [ "$worktree" = 1 ]; then
+      ref=$(current_branch "$dir")
+      cp "$dir/composer.json" "$dir/composer.lock" "$work/$name/" 2>/dev/null || {
+        rows="$rows$name	$ref	-	-	no composer.lock
+"; nbad=$((nbad + 1)); continue; }
+    else
+      [ "$nofetch" = 1 ] || fetch "$dir" || warn "$name: fetch failed; using what was last fetched"
+      ref=origin/$branch
+      # A checkout without a remote-tracking branch (CI) has the local one.
+      if ! has_ref "$dir" "$ref" && has_ref "$dir" "refs/heads/$branch"; then ref=$branch; fi
+      if ! git -C "$dir" show "$ref:composer.lock" >"$work/$name/composer.lock" 2>/dev/null ||
+        ! git -C "$dir" show "$ref:composer.json" >"$work/$name/composer.json" 2>/dev/null; then
+        rows="$rows$name	$ref	-	-	no composer.lock on $ref
+"
+        nbad=$((nbad + 1))
+        continue
+      fi
+    fi
+    nrepo=$((nrepo + 1))
+    if [ "$kind" = base ]; then base=-; else base=$(lock_version "$work/$name/composer.lock" "$BASE_PACKAGE"); fi
+    locked=$(lock_version "$work/$name/composer.lock" drupal/core)
+    read -r state latest <<<"$(core_state "$locked")"
+    case $state in
+      ok) corecol=$locked ;;
+      behind) corecol="$locked (latest $latest)" ;;
+      insecure) corecol="$locked INSECURE (latest $latest)"; nbad=$((nbad + 1)); core_legend=1 ;;
+      unsupported) corecol="$locked UNSUPPORTED"; nbad=$((nbad + 1)); core_legend=1 ;;
+      *) corecol="${locked:--}" ;;
+    esac
+    if ! out=$(audit_lock "$work/$name"); then
+      rows="$rows$name	$ref	${base:--}	$corecol	audit failed (see $AUDIT_LOG)
+"
+      nbad=$((nbad + 1))
+      continue
+    fi
+    n=0
+    if [ -n "$out" ]; then
+      n=$(printf '%s\n' "$out" | wc -l | tr -d ' ')
+      nbad=$((nbad + 1))
+      findings="$findings$(printf '%s\n' "$out" | sed "s/^/$name	/")
+"
+    fi
+    rows="$rows$name	$ref	${base:--}	$corecol	$n
+"
+  done 3<<EOF
+$AUDIT_REPOS
+EOF
+  rm -rf "$work"
+
+  echo
+  [ "$worktree" = 0 ] || refhead='WORKING TREE'
+  printf '%-30s %-26s %-9s %-34s %s\n' REPOSITORY "$refhead" BASE 'DRUPAL CORE' ADVISORIES
+  printf '%s' "$rows" | while IFS='	' read -r name ref base corecol n; do
+    printf '%-30s %-26s %-9s %-34s %s\n' "$name" "$ref" "$base" "$corecol" "$n"
+  done
+
+  # One line per package and installed version (worst rating first), or
+  # with --details one entry per advisory; each with the repositories.
+  if [ -n "$findings" ]; then
+    echo
+    echo "Advisories:"
+    printf '%s' "$findings" | awk -F '\t' -v details="$details" '
+      function rank(c) {
+        c = tolower(c)
+        if (c == "highly critical") return 6
+        if (c == "critical") return 5
+        if (c == "high") return 4
+        if (c == "moderately critical" || c == "medium") return 3
+        if (c == "less critical" || c == "low") return 2
+        if (c == "not critical") return 1
+        return 0
+      }
+      function add(list, item) { return index(", " list ", ", ", " item ", ") ? list : list (list == "" ? "" : ", ") item }
+      {
+        pkg = $2 " " $3 ($4 == "dev" ? " (dev only)" : "")
+        if (!(pkg in seen)) { seen[pkg] = 1; pkgs[++np] = pkg; worst[pkg] = -1 }
+        prepos[pkg] = add(prepos[pkg], $1)
+        if (rank($6) > worst[pkg]) { worst[pkg] = rank($6); wlabel[pkg] = $6 }
+        key = pkg "\t" $5
+        if (!(key in aseen)) { aseen[key] = 1; count[pkg]++; ids[pkg] = add(ids[pkg], $5)
+          sub(/^CVE-[0-9]+-[0-9]+: /, "", $7)
+          entry[pkg] = entry[pkg] sprintf("      %s  %s: %s\n        %s\n", $5, ($6 == "-" ? "unrated" : $6), $7, $8) }
+      }
+      END {
+        # Worst first, then in the order found.
+        for (i = 1; i <= np; i++) order[i] = i
+        for (i = 2; i <= np; i++) for (j = i; j > 1 && worst[pkgs[order[j]]] > worst[pkgs[order[j - 1]]]; j--) {
+          t = order[j]; order[j] = order[j - 1]; order[j - 1] = t }
+        for (i = 1; i <= np; i++) {
+          p = pkgs[order[i]]
+          printf "  %-40s %3d  %-20s in: %s\n", p, count[p], (wlabel[p] == "-" ? "unrated" : wlabel[p]), prepos[p]
+          if (details == 1) printf "%s", entry[p]
+          else if (count[p] <= 3) printf "      %s\n", ids[p]
+        }
+      }'
+    [ "$details" = 1 ] || echo "  (--details lists every advisory with its link)"
+  fi
+
+  if [ "$core_legend" = 1 ]; then
+    echo
+    echo "DRUPAL CORE: INSECURE means drupal.org has a security release after this one; UNSUPPORTED, no"
+    echo "security support for that minor. drupal.org: https://www.drupal.org/security"
+  fi
+  if [ "$nbad" -gt 0 ]; then
+    [ -s "$AUDIT_LOG" ] || rm -f "$AUDIT_LOG"
+    exit 1
+  fi
+  rm -f "$AUDIT_LOG"
+  echo
+  echo "No advisories in $nrepo repositories."
+}
+
+# ---------------------------------------------------------------------------
 
 command=${1:-help}
 [ $# -gt 0 ] && shift
 case $command in
   help|-h|--help) usage; exit 0 ;;
-  doctor|status|sync|canary|bump|release) ;;
+  doctor|status|sync|canary|bump|release|audit) ;;
   *) usage >&2; exit 2 ;;
 esac
 

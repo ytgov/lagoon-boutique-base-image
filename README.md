@@ -96,6 +96,8 @@ are kept only for sites not yet on Drupal 11 and will be decommissioned.
   (see [Maintenance commands](#maintenance-commands)).
 - `patches/`: patches the base keeps itself (see [patches/README.md](patches/README.md)).
 - `.github/workflows/docker-build.yml`: builds, tests and publishes the images.
+- `.github/workflows/security-audit.yml`: checks the base's and the template's
+  `composer.lock` for security advisories every six hours, and opens an issue.
 - `.github/dependabot.yml`: weekly update pull requests.
 - `.ddev/`: a DDEV project for working on the base.
 
@@ -199,6 +201,7 @@ git fails rather than prompting.
 | `boutique.sh canary [REPO...]` | Runs this checkout's canary (`scripts/canary.sh` in DDEV) on the working tree of the template, a site, or `all` (the default), uncommitted changes included, and lists which passed. A site's own CI tests the release in its `composer.lock` instead. |
 | `boutique.sh bump [REPO...]` | Moves the template or sites (`all` by default) to a base release (the latest by default): `composer.lock` and the `lagoon/*.dockerfile` tags, then `updb`, `cr` and `cst` in the local DDEV site. It needs the template on its working branch and each site on its release branch, with no uncommitted changes to `composer.*` or `lagoon/`, and the release's images published. It also sets the MariaDB image in `docker-compose.yml` to the release's, unless the repository uses another MariaDB image or a newer tag. It never downgrades or commits, and prints the commit commands (one for the base, one for MariaDB). It can run the canary after each bump. |
 | `boutique.sh release` | Tags the head of `prodNN` on GitHub as the next base release (the next patch by default), after checking that it isn't released yet, that it's the merge of the pull request you expect (`--pr`), and that its build passed. It lists the commits since the last release and asks before tagging, then waits for the tag build, checks the three published images and runs `sync`. It never tags a local branch. Maintainers and administrators only (see [Roles](#roles)). |
+| `boutique.sh audit [REPO...]` | Checks the `composer.lock` committed on each repository's release branch (`all` by default, the base included) against published security advisories (Composer's audit in Docker, which includes drupal.org's), and its Drupal core against drupal.org's release history (insecure or unsupported). One table, then one line per vulnerable package with the repositories that have it; `--details` lists every advisory. Exits 1 when anything is found. Changes nothing. The same check runs on the base and the template every six hours (see [Security measures](#security-measures)). |
 
 Each command's options are in [boutique.sh](#boutiquesh) under
 [Script reference](#script-reference).
@@ -425,6 +428,7 @@ scripts/boutique.sh <command> [options]
 | `canary [REPO...]` | Run the base checkout's canary (`scripts/canary.sh` in DDEV) on the working tree of each REPO: `template`, a site name, or `all` (the default: the template and every site). Uncommitted changes are included. Each run replaces the previous `ytg-canary` DDEV project. |
 | `bump [REPO...]` | Move each REPO (as for `canary`) to a base release: `composer.lock` and `lagoon/*.dockerfile`, then `updb`, `cr` and `cst` in its DDEV site; and the MariaDB image in `docker-compose.yml` to the release's, unless the REPO uses another image or a newer tag. The template must be on its working branch, a site on its release branch, with no uncommitted changes to `composer.*`, `lagoon/` or (when MariaDB moves) `docker-compose.yml`. Never commits. |
 | `release` | Tag the head of `prodNN` on GitHub as the next base release, after checking that it isn't released yet and that its build passed; then wait for the tag build, check the published images and run `sync`. Asks before tagging. Never uses a local branch. |
+| `audit [REPO...]` | Check each REPO's `composer.lock` (`base`, `template`, a site, or `all`, the default) against published security advisories (`composer audit` in Docker, drupal.org's included), and its Drupal core against drupal.org's release history. Audits the lock committed on the release branch on origin. Exits 1 when anything is found. Changes nothing. |
 | `help` | Show the help. |
 
 | Command | Option | What it does |
@@ -441,6 +445,9 @@ scripts/boutique.sh <command> [options]
 | `release` | `--to VERSION` | This version instead, such as `v11.4.0`. |
 | `release` | `-y`, `--yes` | Don't ask before tagging. |
 | `release` | `-D`, `--dry-run` | Check everything; don't tag. |
+| `audit` | `--worktree` | Audit the working trees' `composer.lock` instead. |
+| `audit` | `--details` | List every advisory with its link. |
+| `audit` | `--no-fetch` | Use what was last fetched. |
 
 **Credentials.** GitHub API calls use the GitHub CLI's sign-in
 (`gh auth login`). git over HTTPS needs a credential helper
@@ -448,8 +455,8 @@ scripts/boutique.sh <command> [options]
 never prompts.
 
 **Requires** bash 3.2 or later, git and `gh`. `doctor` also checks Docker and
-DDEV; `canary` and `bump` need them, and `release` uses Docker to check the
-published images.
+DDEV; `canary` and `bump` need them, `release` uses Docker to check the
+published images, and `audit` needs Docker and curl.
 
 ### canary.sh
 
@@ -550,6 +557,13 @@ should keep these measures.
   vulnerability reporting or by email ([SECURITY.md](SECURITY.md)).
 - Dependabot opens security updates as they're published, and version updates
   weekly.
+- A scheduled audit (`.github/workflows/security-audit.yml`, every six hours)
+  runs `scripts/boutique.sh audit` on the base's and the template's
+  `composer.lock`. When it finds an advisory or an insecure Drupal core, it
+  opens or updates the issue "Security advisories on prodNN" and the run fails,
+  so GitHub emails watchers; new findings are added as comments. It closes the
+  issue once everything is clean. Sites aren't included: run
+  `scripts/boutique.sh audit` for them.
 - Release branches need a reviewed pull request and a passing canary; release
   tags can't be changed once sites depend on them.
 - Actions are pinned to commit SHAs, so a compromised action can't change
