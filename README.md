@@ -96,6 +96,8 @@ are kept only for sites not yet on Drupal 11 and will be decommissioned.
   (see [Maintenance commands](#maintenance-commands)).
 - `patches/`: patches the base keeps itself (see [patches/README.md](patches/README.md)).
 - `.github/workflows/docker-build.yml`: builds, tests and publishes the images.
+- `.github/workflows/security-audit.yml`: checks the base's and the template's
+  `composer.lock` for security advisories every six hours, and opens an issue.
 - `.github/dependabot.yml`: weekly update pull requests.
 - `.ddev/`: a DDEV project for working on the base.
 
@@ -199,6 +201,8 @@ git fails rather than prompting.
 | `boutique.sh canary [REPO...]` | Runs this checkout's canary (`scripts/canary.sh` in DDEV) on the working tree of the template, a site, or `all` (the default), uncommitted changes included, and lists which passed. A site's own CI tests the release in its `composer.lock` instead. |
 | `boutique.sh bump [REPO...]` | Moves the template or sites (`all` by default) to a base release (the latest by default): `composer.lock` and the `lagoon/*.dockerfile` tags, then `updb`, `cr` and `cst` in the local DDEV site. It needs the template on its working branch and each site on its release branch, with no uncommitted changes to `composer.*` or `lagoon/`, and the release's images published. It also sets the MariaDB image in `docker-compose.yml` to the release's, unless the repository uses another MariaDB image or a newer tag. It never downgrades or commits, and prints the commit commands (one for the base, one for MariaDB). It can run the canary after each bump. |
 | `boutique.sh release` | Tags the head of `prodNN` on GitHub as the next base release (the next patch by default), after checking that it isn't released yet, that it's the merge of the pull request you expect (`--pr`), and that its build passed. It lists the commits since the last release and asks before tagging, then waits for the tag build, checks the three published images and runs `sync`. It never tags a local branch. Maintainers and administrators only (see [Roles](#roles)). |
+| `boutique.sh audit [REPO...]` | Checks the `composer.lock` committed on each repository's release branch (`all` by default, the base included) against published security advisories (Composer's audit in Docker, which includes drupal.org's), and its Drupal core against drupal.org's release history (insecure or unsupported). One table, then one line per vulnerable package with the repositories that have it; `--details` lists every advisory. Exits 1 when anything is found. Changes nothing. The same check runs on the base and the template every six hours (see [Security measures](#security-measures)). |
+| `boutique.sh update [core] [PACKAGE...]` | Updates the base's `composer.lock` on its working branch (fast-forwarded to `prodNN` first): Drupal core and/or named packages, with their dependencies, in the base's DDEV project. It lists what moved, refuses major versions, audits the new lock (what it fixes and what remains), runs the canary on the template's working tree, and prints the commit command with a draft message such as "Update Drupal core to 11.4.14, Symfony and Twig for SA-CORE-2026-017, 018 and 019." With `--security` it also updates every package with an advisory (and core if it's insecure), and fails if any advisory remains. It never commits. |
 
 Each command's options are in [boutique.sh](#boutiquesh) under
 [Script reference](#script-reference).
@@ -281,11 +285,20 @@ next version.
 ### Updating core or modules within a major version
 
 1. Update on the working branch:
-   - core: `ddev composer update "drupal/core-*" -W`;
-   - one module: `ddev composer update drupal/<module> -W`;
+   - core: `scripts/boutique.sh update core` (by hand:
+     `ddev composer update "drupal/core-*" -W`);
+   - one module: `scripts/boutique.sh update drupal/<module>`
+     (`ddev composer update drupal/<module> -W`);
+   - a security fix: `scripts/boutique.sh update --security`, which updates
+     whatever `scripts/boutique.sh audit` reports, and core if it's insecure.
+     Composer won't update anything else while the lock has an insecure core,
+     so start with this;
    - a module's new major version: change its constraint in `composer.json`
-     first. Dependabot doesn't propose major versions; they're upgraded on
-     purpose.
+     first (`update` refuses majors). Dependabot shouldn't propose major
+     versions; they're upgraded on purpose.
+
+   `update` runs the canary and audits the result; the manual steps 2 and 3
+   still apply.
 2. Read the release notes for update hooks, configuration changes and
    dropped patches. If a patch no longer applies, remove or replace it (see
    [patches/README.md](patches/README.md)).
@@ -425,6 +438,8 @@ scripts/boutique.sh <command> [options]
 | `canary [REPO...]` | Run the base checkout's canary (`scripts/canary.sh` in DDEV) on the working tree of each REPO: `template`, a site name, or `all` (the default: the template and every site). Uncommitted changes are included. Each run replaces the previous `ytg-canary` DDEV project. |
 | `bump [REPO...]` | Move each REPO (as for `canary`) to a base release: `composer.lock` and `lagoon/*.dockerfile`, then `updb`, `cr` and `cst` in its DDEV site; and the MariaDB image in `docker-compose.yml` to the release's, unless the REPO uses another image or a newer tag. The template must be on its working branch, a site on its release branch, with no uncommitted changes to `composer.*`, `lagoon/` or (when MariaDB moves) `docker-compose.yml`. Never commits. |
 | `release` | Tag the head of `prodNN` on GitHub as the next base release, after checking that it isn't released yet and that its build passed; then wait for the tag build, check the published images and run `sync`. Asks before tagging. Never uses a local branch. |
+| `audit [REPO...]` | Check each REPO's `composer.lock` (`base`, `template`, a site, or `all`, the default) against published security advisories (`composer audit` in Docker, drupal.org's included), and its Drupal core against drupal.org's release history. Audits the lock committed on the release branch on origin. Exits 1 when anything is found. Changes nothing. |
+| `update [core] [PACKAGE...]` | Update the base's `composer.lock` on its working branch (fast-forwarded to `prodNN` first): Drupal core (`core`) and/or the named packages, with their dependencies, in the base's DDEV project. Lists what moved, refuses major versions, audits the new lock, checks core against drupal.org, runs the canary on the template's working tree, and prints the commit command with a draft message. Never commits. |
 | `help` | Show the help. |
 
 | Command | Option | What it does |
@@ -441,6 +456,12 @@ scripts/boutique.sh <command> [options]
 | `release` | `--to VERSION` | This version instead, such as `v11.4.0`. |
 | `release` | `-y`, `--yes` | Don't ask before tagging. |
 | `release` | `-D`, `--dry-run` | Check everything; don't tag. |
+| `audit` | `--worktree` | Audit the working trees' `composer.lock` instead. |
+| `audit` | `--details` | List every advisory with its link. |
+| `audit` | `--no-fetch` | Use what was last fetched. |
+| `update` | `--security` | Also update every package with an advisory, and core if it's insecure; fail if any advisory remains. |
+| `update` | `--no-canary` | Skip the canary. |
+| `update` | `-D`, `--dry-run` | Show what would change. |
 
 **Credentials.** GitHub API calls use the GitHub CLI's sign-in
 (`gh auth login`). git over HTTPS needs a credential helper
@@ -448,8 +469,9 @@ scripts/boutique.sh <command> [options]
 never prompts.
 
 **Requires** bash 3.2 or later, git and `gh`. `doctor` also checks Docker and
-DDEV; `canary` and `bump` need them, and `release` uses Docker to check the
-published images.
+DDEV; `canary` and `bump` need them, `release` uses Docker to check the
+published images, `audit` needs Docker and curl, and `update` needs all of
+them.
 
 ### canary.sh
 
@@ -550,6 +572,13 @@ should keep these measures.
   vulnerability reporting or by email ([SECURITY.md](SECURITY.md)).
 - Dependabot opens security updates as they're published, and version updates
   weekly.
+- A scheduled audit (`.github/workflows/security-audit.yml`, every six hours)
+  runs `scripts/boutique.sh audit` on the base's and the template's
+  `composer.lock`. When it finds an advisory or an insecure Drupal core, it
+  opens or updates the issue "Security advisories on prodNN" and the run fails,
+  so GitHub emails watchers; new findings are added as comments. It closes the
+  issue once everything is clean. Sites aren't included: run
+  `scripts/boutique.sh audit` for them.
 - Release branches need a reviewed pull request and a passing canary; release
   tags can't be changed once sites depend on them.
 - Actions are pinned to commit SHAs, so a compromised action can't change
