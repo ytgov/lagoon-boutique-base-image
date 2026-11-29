@@ -318,9 +318,11 @@ applies.
 ### Updating PHP, the Lagoon images or MariaDB
 
 The Lagoon image tags are set in `Dockerfile.cli`, `Dockerfile.php` and
-`Dockerfile.nginx`; Dependabot proposes new ones. Change all three together,
-and the MariaDB image in `docker-compose.yml` and in the workflow's database
-service to match.
+`Dockerfile.nginx`, and the MariaDB image in `docker-compose.yml`. Dependabot
+proposes a new Lagoon release for all four in one pull request (the
+`lagoon-images` group). The workflow starts the canary's database from the
+`docker-compose.yml` image, so it needs no change of its own. When updating
+by hand, change all four together.
 
 A PHP version change also means changing `config.platform.php` in
 `composer.json` and the PHP version in `.ddev/config.yaml`. Release it as a

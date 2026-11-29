@@ -10,6 +10,17 @@
 # that breaks a site built from the template fails before it can be merged.
 
 version: 2
+
+# A Lagoon release updates the images in Dockerfile.cli, Dockerfile.php,
+# Dockerfile.nginx and docker-compose.yml (MariaDB) together, so they come in
+# one PR. The workflow reads the canary's MariaDB image from
+# docker-compose.yml. Its entries set no target-branch: Dependabot opens PRs
+# against the default branch (prod11) anyway.
+multi-ecosystem-groups:
+  lagoon-images:
+    schedule:
+      interval: weekly
+
 updates:
   # Constraints in composer.json are the floor every child site gets, so
   # raise them rather than only updating composer.lock. Major versions can
@@ -45,20 +56,14 @@ updates:
   # The Lagoon images in Dockerfile.cli, Dockerfile.php and Dockerfile.nginx.
   - package-ecosystem: docker
     directory: /
-    target-branch: prod11
-    schedule:
-      interval: weekly
-    groups:
-      lagoon-images:
-        patterns:
-          - uselagoon/*
+    patterns: ["uselagoon/*"]
+    multi-ecosystem-group: lagoon-images
 
   # The MariaDB image in docker-compose.yml.
   - package-ecosystem: docker-compose
     directory: /
-    target-branch: prod11
-    schedule:
-      interval: weekly
+    patterns: ["uselagoon/*"]
+    multi-ecosystem-group: lagoon-images
 
   - package-ecosystem: github-actions
     directory: /
