@@ -59,6 +59,20 @@
 #     --worktree      Audit the working trees' composer.lock instead.
 #     --details       List every advisory with its link.
 #     --no-fetch      Use what was last fetched.
+#   update [core] [PACKAGE...]
+#                     Update the base's composer.lock on its working branch
+#                     (fast-forwarded to prodNN first): Drupal core ("core")
+#                     and/or the named packages (vendor/name), with their
+#                     dependencies, in the base's DDEV project. Then lists
+#                     what moved, refuses major versions, audits the new lock
+#                     (what it fixes, what remains), checks core against
+#                     drupal.org, runs the canary on the template's working
+#                     tree, and prints the commit command with a draft
+#                     message. Never commits.
+#     --security      Also update every package with an advisory, and core if
+#                     it's insecure; fail if any advisory remains.
+#     --no-canary     Skip the canary.
+#     -D, --dry-run   Show what would change.
 #   help              Show this help.
 #
 # Workspace:
@@ -762,6 +776,25 @@ EOF
 
 BUMP_LOG=
 
+# Runs composer ARGS in DDEV project $1, with the gh token as COMPOSER_AUTH
+# for this run only (Composer reads vcs repositories through the GitHub API).
+# Prints the output with the token blanked out: DDEV echoes a failing
+# command, environment included.
+ddev_composer() {
+  local dir=$1 token out rc=0
+  shift
+  token=$(gh auth token 2>/dev/null || true)
+  if [ -n "$token" ]; then
+    out=$(cd "$dir" && ddev exec env "COMPOSER_AUTH={\"github-oauth\":{\"github.com\":\"$token\"}}" \
+      composer "$@" 2>&1) || rc=$?
+    out=${out//"$token"/<gh-token>}
+  else
+    out=$(cd "$dir" && ddev exec composer "$@" 2>&1) || rc=$?
+  fi
+  printf '%s\n' "$out"
+  return "$rc"
+}
+
 # Moves checkout $2 (kind $1, name $3, release branch $4) to base $5: the
 # lock and the Dockerfiles, and the MariaDB image in docker-compose.yml to the
 # one in that release's docker-compose.yml.
@@ -873,7 +906,7 @@ bump_repo() {
 # The lock and Dockerfile part of bump_repo, then updb and cst in the local
 # site. Returns non-zero (after reporting) when bump_repo should stop.
 bump_base() {
-  local dir=$1 version=$2 locked tags image changes out f tmp token auth
+  local dir=$1 version=$2 locked tags image changes out f tmp
   # The images must be published before the Dockerfiles point at them.
   while IFS= read -r image; do
     [ -n "$image" ] || continue
@@ -890,13 +923,8 @@ EOF
     (cd "$dir" && ddev start >>"$BUMP_LOG" 2>&1) || { fail "ddev start failed (see $BUMP_LOG)"; return 1; }
   fi
 
-  # Composer reads the base from GitHub; pass the gh token for this run only.
-  auth=()
-  token=$(gh auth token 2>/dev/null || true)
-  [ -z "$token" ] || auth=(env "COMPOSER_AUTH={\"github-oauth\":{\"github.com\":\"$token\"}}")
   echo "    ...  composer update $BASE_PACKAGE to $version"
-  if ! out=$(cd "$dir" && ddev exec "${auth[@]+"${auth[@]}"}" \
-    composer update "$BASE_PACKAGE" --with "$BASE_PACKAGE:${version#v}" -W --no-interaction 2>&1); then
+  if ! out=$(ddev_composer "$dir" update "$BASE_PACKAGE" --with "$BASE_PACKAGE:${version#v}" -W --no-interaction); then
     printf '%s\n' "$out" >>"$BUMP_LOG"
     fail "composer update failed (see $BUMP_LOG); restore with: git -C ${dir#"$ROOT"/} checkout -- composer.lock"
     return 1
@@ -938,7 +966,7 @@ EOF
     warn "no installed local site: skipped updb and cst"
   else
     out=$(cd "$dir" && ddev drush updatedb -y 2>&1) || { fail "drush updatedb failed:"; printf '%s\n' "$out" | sed 's/^/          /'; return 1; }
-    if printf '%s\n' "$out" | grep -q 'No pending updates'; then
+    if grep -q 'No pending updates' <<<"$out"; then
       pass "drush updatedb: no pending updates"
     else
       info "drush updatedb ran updates:"
@@ -946,7 +974,7 @@ EOF
     fi
     (cd "$dir" && ddev drush cache:rebuild -q) || warn "drush cache:rebuild failed"
     out=$(cd "$dir" && ddev drush config:status 2>&1) || true
-    if printf '%s\n' "$out" | grep -q 'No differences'; then
+    if grep -q 'No differences' <<<"$out"; then
       pass "drush config:status: no differences"
     else
       fail "drush config:status shows differences (an update changed config? export and review it):"
@@ -1431,12 +1459,282 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# update
+
+# "name<TAB>version" for every package in lock file $1, sorted.
+lock_packages() {
+  awk '/^            "name": / { n = $2; gsub(/[",]/, "", n) }
+       /^            "version": / { v = $2; gsub(/[",]/, "", v); print n "\t" v }' "$1" 2>/dev/null | sort
+}
+
+# The major version of $1: 2.0.2 -> 2, v7.4.24 -> 7, 8.x-3.1 -> 3.
+major_of() {
+  local v=${1#v}
+  case $v in
+    8.x-*) v=${v#8.x-} ;;
+  esac
+  echo "${v%%.*}"
+}
+
+# "A", "A and B", "A, B and C".
+join_and() {
+  local n=$# out='' i=0 x
+  for x in "$@"; do
+    i=$((i + 1))
+    if [ "$i" = 1 ]; then out=$x
+    elif [ "$i" = "$n" ]; then out="$out and $x"
+    else out="$out, $x"
+    fi
+  done
+  echo "$out"
+}
+
+# A display name for package $1 in a commit message: Symfony, Twig, Guzzle,
+# or the package's name without its vendor (a Drupal project's machine name).
+package_label() {
+  case $1 in
+    symfony/*) echo Symfony ;;
+    twig/*) echo Twig ;;
+    guzzlehttp/*) echo Guzzle ;;
+    *) echo "${1#*/}" ;;
+  esac
+}
+
+# Advisory IDs on stdin, one per line, as "SA-CORE-2026-017, 018 and 019":
+# drupal.org's IDs only, each group's later numbers shortened, groups
+# separated by commas.
+sa_list() {
+  local groups=() prefix last='' ids=() x
+  while IFS= read -r x; do
+    case $x in SA-*-[0-9][0-9][0-9][0-9]-*) ;; *) continue ;; esac
+    prefix=${x%-*}-
+    if [ "$prefix" != "$last" ]; then
+      [ ${#ids[@]} -eq 0 ] || groups+=("$(join_and "${ids[@]}")")
+      ids=("$x")
+      last=$prefix
+    else
+      ids+=("${x#"$prefix"}")
+    fi
+  done <<EOF
+$(sort -u)
+EOF
+  [ ${#ids[@]} -eq 0 ] || groups+=("$(join_and "${ids[@]}")")
+  [ ${#groups[@]} -eq 0 ] || { x=$(printf '%s, ' "${groups[@]}"); echo "${x%, }"; }
+}
+
+cmd_update() {
+  local security=0 canary=1 core=0 pkgs=() targets=() dir=$ROOT/$BASE_NAME x p
+  local work before_ids after_ids fixed=() remaining before after changes='' corenew coreold
+  local state latest names=() subject out new majors=''
+  while [ $# -gt 0 ]; do
+    case $1 in
+      core) core=1; shift ;;
+      --security) security=1; shift ;;
+      --no-canary) canary=0; shift ;;
+      -D|--dry-run) DRY_RUN=1; shift ;;
+      -*) die "unknown update option: $1" ;;
+      */*) pkgs+=("$1"); shift ;;
+      *) die "$1 isn't core or a vendor/package name" ;;
+    esac
+  done
+  [ "$core" = 1 ] || [ ${#pkgs[@]} -gt 0 ] || [ "$security" = 1 ] ||
+    die "name what to update: core, packages (vendor/name), or --security"
+  is_checkout "$dir" || die "no base checkout at $dir"
+  [ "$(current_branch "$dir")" = "$WORK_BRANCH" ] ||
+    die "the base is on $(current_branch "$dir"): switch to $WORK_BRANCH first"
+  [ -z "$(git -C "$dir" status --porcelain -- composer.json composer.lock 2>/dev/null)" ] ||
+    die "the base's composer.json or composer.lock has uncommitted changes: commit or discard them first"
+  need_docker
+
+  step "$BASE_NAME on $WORK_BRANCH"
+  fetch "$dir" --tags || warn "couldn't fetch; using what was last fetched"
+  has_ref "$dir" "origin/$WORK_BRANCH" && fast_forward "$dir" "$WORK_BRANCH" "origin/$WORK_BRANCH"
+  fast_forward "$dir" "$WORK_BRANCH" "origin/$RELEASE_BRANCH"
+  if [ "$DRY_RUN" = 0 ] && ! git -C "$dir" merge-base --is-ancestor "origin/$RELEASE_BRANCH" HEAD; then
+    die "$WORK_BRANCH doesn't contain origin/$RELEASE_BRANCH and can't be fast-forwarded to it: sort that out first"
+  fi
+
+  CORE_FEED=$(core_feed)
+  AUDIT_LOG=$(mktemp "${TMPDIR:-/tmp}/boutique-update.XXXXXX")
+  work=$(mktemp -d "${TMPDIR:-/tmp}/boutique-update.XXXXXX")
+  mkdir -p "$work/before" "$work/after"
+  cp "$dir/composer.json" "$dir/composer.lock" "$work/before/"
+  coreold=$(lock_version "$dir/composer.lock" drupal/core)
+
+  # What's vulnerable now, to know what an update fixes (and, with
+  # --security, what to update).
+  if ! before=$(audit_lock "$work/before"); then
+    rm -rf "$work"
+    die "composer audit failed (see $AUDIT_LOG)"
+  fi
+  before_ids=$(printf '%s\n' "$before" | awk -F '\t' 'NF { print $4 }' | sort -u)
+  read -r state latest <<<"$(core_state "$coreold")"
+  info "Drupal core $coreold ($state${latest:+, latest $latest})"
+  if [ -n "$before" ]; then
+    info "advisories now: $(printf '%s\n' "$before" | awk -F '\t' 'NF { print $1 }' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+  else
+    pass "no advisories in composer.lock"
+  fi
+  if [ "$security" = 1 ]; then
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
+      if [ "$p" = drupal/core ]; then core=1; else pkgs+=("$p"); fi
+    done <<EOF
+$(printf '%s\n' "$before" | awk -F '\t' 'NF { print $1 }' | sort -u)
+EOF
+    [ "$state" = insecure ] && core=1
+  fi
+  if [ "$core" = 1 ]; then
+    while IFS= read -r p; do
+      [ -n "$p" ] && targets+=("$p")
+    done <<EOF
+$(grep -oE '"drupal/core[a-z-]*": "' "$dir/composer.json" | sed 's/"//g; s/: $//' | sort -u)
+EOF
+    targets+=(drupal/core)
+  fi
+  targets+=("${pkgs[@]+"${pkgs[@]}"}")
+  if [ ${#targets[@]} -eq 0 ]; then
+    rm -rf "$work" "$AUDIT_LOG"
+    echo
+    echo "Nothing to update: no advisories and an up-to-date core."
+    return 0
+  fi
+
+  step "composer update"
+  info "${targets[*]} -W"
+  if ! (cd "$dir" && ddev describe -j 2>/dev/null) | grep -q '"status": *"running"'; then
+    info "starting DDEV"
+    (cd "$dir" && ddev start >>"$AUDIT_LOG" 2>&1) || { rm -rf "$work"; die "ddev start failed (see $AUDIT_LOG)"; }
+  fi
+  if [ "$DRY_RUN" = 1 ]; then
+    out=$(ddev_composer "$dir" update "${targets[@]}" -W --dry-run --no-interaction) || true
+    # Only the lock file operations, not installing into vendor/.
+    out=$(printf '%s\n' "$out" | awk '/^(Installing dependencies from lock file|Package operations)/ { exit }
+      /^  - (Upgrading|Downgrading|Removing|Locking) / { sub(/^  - /, "    would: "); print }')
+    if [ -n "$out" ]; then printf '%s\n' "$out"; else info "nothing would change"; fi
+    rm -rf "$work" "$AUDIT_LOG"
+    echo
+    echo "Dry run: nothing was changed."
+    return 0
+  fi
+  if ! out=$(ddev_composer "$dir" update "${targets[@]}" -W --no-interaction); then
+    printf '%s\n' "$out" >>"$AUDIT_LOG"
+    (cd "$dir" && ddev mutagen sync >/dev/null 2>&1) || true
+    rm -rf "$work"
+    if grep -q 'because they are affected by security advisories' <<<"$out"; then
+      fail "Composer won't resolve against the insecure packages in composer.lock: run update --security first, or add --security to this update"
+    elif grep -qi 'could not apply patch\|cannot apply patch' <<<"$out"; then
+      fail "a patch no longer applies: see $AUDIT_LOG"
+    else
+      fail "composer update failed: see $AUDIT_LOG"
+    fi
+    echo "    restore with: git -C ${dir#"$ROOT"/} checkout -- composer.lock"
+    exit 1
+  fi
+  printf '%s\n' "$out" >>"$AUDIT_LOG"
+  (cd "$dir" && ddev mutagen sync >/dev/null 2>&1) || true
+
+  # What moved.
+  changes=$(join -t '	' -a 2 -e - -o '0,1.2,2.2' <(lock_packages "$work/before/composer.lock") \
+    <(lock_packages "$dir/composer.lock") | awk -F '\t' '$2 != $3')
+  changes="$changes$(join -t '	' -v 1 -o '0,1.2' <(lock_packages "$work/before/composer.lock") \
+    <(lock_packages "$dir/composer.lock") | awk -F '\t' '{ printf "\n%s\t%s\t(removed)", $1, $2 }')"
+  changes=$(printf '%s\n' "$changes" | sed '/^$/d')
+  if [ -z "$changes" ]; then
+    rm -rf "$work" "$AUDIT_LOG"
+    pass "already up to date: composer.lock didn't change"
+    [ -z "$before" ] || { fail "advisories remain: $(printf '%s\n' "$before_ids" | tr '\n' ' ')"; exit 1; }
+    return 0
+  fi
+  while IFS='	' read -r p x new; do
+    info "$p $x -> $new"
+    if [ "$x" != - ] && [ "$new" != "(removed)" ] && [ "$(major_of "$x")" != "$(major_of "$new")" ]; then
+      majors="$majors $p"
+    fi
+  done <<EOF
+$changes
+EOF
+  if [ -n "$majors" ]; then
+    fail "major version change:$majors. Majors are done deliberately; restore with: git -C ${dir#"$ROOT"/} checkout -- composer.lock"
+  fi
+  corenew=$(lock_version "$dir/composer.lock" drupal/core)
+  if [ "$corenew" != "$coreold" ]; then
+    read -r state latest <<<"$(core_state "$corenew")"
+    case $state in
+      ok) pass "Drupal core $corenew (the latest)" ;;
+      behind) warn "Drupal core $corenew; $latest is released (is composer.json holding it back?)" ;;
+      *) fail "Drupal core $corenew is $state" ;;
+    esac
+  fi
+
+  step "Advisories after"
+  cp "$dir/composer.json" "$dir/composer.lock" "$work/after/"
+  if ! after=$(audit_lock "$work/after"); then
+    fail "composer audit failed (see $AUDIT_LOG)"
+    after=
+  fi
+  after_ids=$(printf '%s\n' "$after" | awk -F '\t' 'NF { print $4 }' | sort -u)
+  while IFS= read -r x; do
+    [ -n "$x" ] || continue
+    grep -qxF "$x" <<<"$after_ids" || fixed+=("$x")
+  done <<EOF
+$before_ids
+EOF
+  if [ ${#fixed[@]} -gt 0 ]; then
+    x=$(printf '%s\n' "${fixed[@]}" | sa_list)
+    out=$(printf '%s\n' "${fixed[@]}" | grep -vc '^SA-' || true)
+    pass "fixes ${#fixed[@]} advisories${x:+: $x}${x:+$( [ "$out" = 0 ] || echo " and $out others")}"
+  fi
+  if [ -n "$after_ids" ]; then
+    remaining=$(printf '%s\n' "$after" | awk -F '\t' 'NF { print $1 " (" $4 ")" }' | sort -u | tr '\n' ' ')
+    if [ "$security" = 1 ]; then fail "advisories remain: $remaining"; else warn "advisories remain: $remaining"; fi
+  else
+    pass "no advisories in composer.lock"
+  fi
+  rm -rf "$work"
+
+  if [ "$canary" = 1 ]; then
+    if run_canary "$TEMPLATE_NAME" "$ROOT/$TEMPLATE_NAME" </dev/null; then
+      pass "canary passed"
+    else
+      fail "canary failed"
+    fi
+  fi
+
+  # A draft commit message: core, then the other updated packages by label
+  # (Symfony, Twig, a Drupal project), then the drupal.org advisories fixed.
+  [ "$corenew" = "$coreold" ] || names+=("Drupal core to $corenew")
+  for p in "${pkgs[@]+"${pkgs[@]}"}"; do
+    grep -q "^$p	" <<<"$changes" || continue
+    x=$(package_label "$p")
+    case " ${names[*]+"${names[*]}"} " in *" $x "*) ;; *) names+=("$x") ;; esac
+  done
+  [ ${#names[@]} -gt 0 ] || names+=("$(package_label "$(printf '%s\n' "$changes" | head -n 1 | cut -f 1)")")
+  subject="Update $(join_and "${names[@]}")"
+  if [ ${#fixed[@]} -gt 0 ]; then
+    x=$(printf '%s\n' "${fixed[@]}" | sa_list)
+    if [ -n "$x" ]; then subject="$subject for $x"; else subject="$subject for ${#fixed[@]} security advisories"; fi
+  fi
+
+  echo
+  echo "Nothing is committed. Review the change (edit the message if needed), then commit:"
+  echo "  git -C ${dir#"$ROOT"/} add composer.lock && git -C ${dir#"$ROOT"/} commit -m \"$subject.\""
+  echo "Then push $WORK_BRANCH, open the PR into $RELEASE_BRANCH, merge, and run: scripts/boutique.sh release"
+  if [ "$nfail" -gt 0 ]; then
+    echo
+    echo "$nfail problem(s); Composer output is in $AUDIT_LOG"
+    exit 1
+  fi
+  rm -f "$AUDIT_LOG"
+}
+
+# ---------------------------------------------------------------------------
 
 command=${1:-help}
 [ $# -gt 0 ] && shift
 case $command in
   help|-h|--help) usage; exit 0 ;;
-  doctor|status|sync|canary|bump|release|audit) ;;
+  doctor|status|sync|canary|bump|release|audit|update) ;;
   *) usage >&2; exit 2 ;;
 esac
 
