@@ -30,13 +30,25 @@
 #     --keep          Keep the site after a passing run (one REPO only).
 #   bump [REPO...]    Move each REPO (as for canary) to a base release:
 #                     composer.lock and lagoon/*.dockerfile, then updb, cr
-#                     and cst in its DDEV site. The template must be on its
-#                     working branch, a site on its release branch, with no
-#                     uncommitted changes to composer.* or lagoon/. Never
-#                     commits.
+#                     and cst in its DDEV site; and the MariaDB image in
+#                     docker-compose.yml to the release's, unless the REPO
+#                     uses another image or a newer tag. The template must be
+#                     on its working branch, a site on its release branch,
+#                     with no uncommitted changes to composer.*, lagoon/ or
+#                     (when MariaDB moves) docker-compose.yml. Never commits.
 #     --to VERSION    The release, such as v11.3.1 (default: the latest).
 #     --canary        Run the canary on each repository after bumping it.
 #     -D, --dry-run   Show what bump would do.
+#   release           Tag the head of prodNN on GitHub as the next base
+#                     release, after checking that it isn't released yet and
+#                     that its build passed; then wait for the tag build,
+#                     check the published images and run sync. Asks before
+#                     tagging. Never uses a local branch.
+#     --pr N          Check that the head is pull request N's merge.
+#     --minor         The next minor version (default: the next patch).
+#     --to VERSION    This version instead, such as v11.4.0.
+#     -y, --yes       Don't ask before tagging.
+#     -D, --dry-run   Check everything; don't tag.
 #   help              Show this help.
 #
 # Workspace:
@@ -224,6 +236,13 @@ locked_base() {
 dockerfile_tags() {
   cat "$1"/lagoon/*.dockerfile 2>/dev/null |
     grep -o "$BASE_NAME-[a-z]*:[^ ]*" | sed 's/.*://' | sort -u || true
+}
+
+# The first uselagoon/mariadb image (name:tag) in a docker-compose.yml, file
+# $1 or stdin. Reads all its input, so it never breaks a pipe.
+compose_mariadb() {
+  awk '!found && match($0, /uselagoon\/mariadb[^ \t"]+/) {
+    print substr($0, RSTART, RLENGTH); found = 1 }' "${1:--}" 2>/dev/null || true
 }
 
 # The latest vMAJOR.x.y tag in the base checkout.
@@ -555,6 +574,7 @@ fast_forward() {
   pass "fast-forwarded $branch to $target ($count commit(s))"
 }
 
+# shellcheck disable=SC2120  # release calls it with no options
 cmd_sync() {
   local kind name dir remote branch
   while [ $# -gt 0 ]; do
@@ -717,10 +737,13 @@ EOF
 
 BUMP_LOG=
 
-# Moves checkout $2 (kind $1, name $3, release branch $4) to base $5.
+# Moves checkout $2 (kind $1, name $3, release branch $4) to base $5: the
+# lock and the Dockerfiles, and the MariaDB image in docker-compose.yml to the
+# one in that release's docker-compose.yml.
 bump_repo() {
   local kind=$1 dir=$2 name=$3 branch=$4 version=$5
-  local expected current locked tags image changes out f tmp token auth
+  local expected current locked tags tmp
+  local base_done=0 db_have db_want db_new=''
   step "$name"
   if ! is_checkout "$dir"; then
     fail "not checked out (run scripts/boutique.sh doctor)"
@@ -750,25 +773,88 @@ bump_repo() {
     fail "composer.lock doesn't lock $BASE_PACKAGE"
     return 0
   fi
-  if [ "$locked" = "$version" ] && [ "$tags" = "${version#v}" ]; then
-    pass "already on $version"
-    return 0
-  fi
-  if version_lt "$version" "$locked"; then
+  [ "$locked" = "$version" ] && [ "$tags" = "${version#v}" ] && base_done=1
+  if [ "$base_done" = 0 ] && version_lt "$version" "$locked"; then
     fail "locked to $locked, newer than $version; bump doesn't downgrade"
     return 0
   fi
-  if [ "$DRY_RUN" = 1 ]; then
-    info "would move from $locked (Dockerfiles: $(echo "$tags" | tr '\n' ' ' | sed 's/ $//')) to $version"
+
+  # MariaDB follows the release's docker-compose.yml, when the site uses the
+  # same image and isn't already on a newer tag.
+  db_have=$(compose_mariadb "$dir/docker-compose.yml")
+  db_want=$(git -C "$ROOT/$BASE_NAME" show "$version:docker-compose.yml" 2>/dev/null | compose_mariadb)
+  if [ -z "$db_have" ] || [ -z "$db_want" ] || [ "$db_have" = "$db_want" ]; then
+    :
+  elif [ "${db_have%:*}" != "${db_want%:*}" ]; then
+    warn "docker-compose.yml uses ${db_have%:*}, the base ${db_want%:*}: left as it is"
+  elif version_lt "${db_want##*:}" "${db_have##*:}"; then
+    info "docker-compose.yml has MariaDB ${db_have##*:}, newer than the base's ${db_want##*:}: left as it is"
+  else
+    db_new=$db_want
+  fi
+  if [ -n "$db_new" ] && [ -n "$(git -C "$dir" status --porcelain -- docker-compose.yml 2>/dev/null)" ]; then
+    fail "docker-compose.yml has uncommitted changes: commit or discard them first"
     return 0
   fi
 
+  if [ "$base_done" = 1 ] && [ -z "$db_new" ]; then
+    pass "already on $version"
+    return 0
+  fi
+  if [ "$DRY_RUN" = 1 ]; then
+    if [ "$base_done" = 0 ]; then
+      info "would move from $locked (Dockerfiles: $(echo "$tags" | tr '\n' ' ' | sed 's/ $//')) to $version"
+    else
+      info "already on $version"
+    fi
+    [ -z "$db_new" ] || info "would move docker-compose.yml's MariaDB from ${db_have##*:} to ${db_new##*:}"
+    return 0
+  fi
+
+  if [ "$base_done" = 0 ]; then
+    bump_base "$dir" "$version" || return 0
+  else
+    pass "already on $version"
+  fi
+
+  if [ -n "$db_new" ]; then
+    tmp=$(mktemp)
+    sed "s#${db_have//./\\.}#$db_new#" "$dir/docker-compose.yml" >"$tmp"
+    cat "$tmp" >"$dir/docker-compose.yml"
+    rm -f "$tmp"
+    if [ "$(compose_mariadb "$dir/docker-compose.yml")" = "$db_new" ]; then
+      pass "docker-compose.yml: MariaDB ${db_new##*:}"
+    else
+      fail "docker-compose.yml still has $(compose_mariadb "$dir/docker-compose.yml")"
+      return 0
+    fi
+  fi
+
+  if [ "$RUN_CANARY" = 1 ]; then
+    if [ "$base_done" = 1 ]; then
+      info "canary skipped: only docker-compose.yml changed, which DDEV and the canary don't use"
+    elif run_canary "$name" "$dir" </dev/null; then
+      pass "canary passed"
+    else
+      fail "canary failed"
+    fi
+  fi
+  [ "$base_done" = 1 ] || BUMPED="$BUMPED
+  git -C ${dir#"$ROOT"/} add composer.lock lagoon && git -C ${dir#"$ROOT"/} commit -m \"Update the base image to $version.\""
+  [ -z "$db_new" ] || BUMPED="$BUMPED
+  git -C ${dir#"$ROOT"/} add docker-compose.yml && git -C ${dir#"$ROOT"/} commit -m \"Update MariaDB to ${db_new##*:}.\""
+}
+
+# The lock and Dockerfile part of bump_repo, then updb and cst in the local
+# site. Returns non-zero (after reporting) when bump_repo should stop.
+bump_base() {
+  local dir=$1 version=$2 locked tags image changes out f tmp token auth
   # The images must be published before the Dockerfiles point at them.
   while IFS= read -r image; do
     [ -n "$image" ] || continue
     if ! docker manifest inspect "$image${version#v}" >/dev/null 2>&1; then
       fail "image $image${version#v} isn't published (has the $version tag build finished?)"
-      return 0
+      return 1
     fi
   done <<EOF
 $(cat "$dir"/lagoon/*.dockerfile | grep -oE "[^[:space:]]*$BASE_NAME-[a-z]+:" | sort -u || true)
@@ -776,7 +862,7 @@ EOF
 
   if ! (cd "$dir" && ddev describe -j 2>/dev/null) | grep -q '"status": *"running"'; then
     info "starting DDEV"
-    (cd "$dir" && ddev start >>"$BUMP_LOG" 2>&1) || { fail "ddev start failed (see $BUMP_LOG)"; return 0; }
+    (cd "$dir" && ddev start >>"$BUMP_LOG" 2>&1) || { fail "ddev start failed (see $BUMP_LOG)"; return 1; }
   fi
 
   # Composer reads the base from GitHub; pass the gh token for this run only.
@@ -788,7 +874,7 @@ EOF
     composer update "$BASE_PACKAGE" --with "$BASE_PACKAGE:${version#v}" -W --no-interaction 2>&1); then
     printf '%s\n' "$out" >>"$BUMP_LOG"
     fail "composer update failed (see $BUMP_LOG); restore with: git -C ${dir#"$ROOT"/} checkout -- composer.lock"
-    return 0
+    return 1
   fi
   printf '%s\n' "$out" >>"$BUMP_LOG"
   # On macOS DDEV syncs files with Mutagen, so the new lock can reach the
@@ -797,7 +883,7 @@ EOF
   locked=$(locked_base "$dir")
   if [ "$locked" != "$version" ]; then
     fail "composer.lock has $BASE_PACKAGE $locked after the update, not $version (see $BUMP_LOG)"
-    return 0
+    return 1
   fi
   pass "composer.lock: $BASE_PACKAGE $version"
   # Other packages the update moved (-W updates the base's dependencies too).
@@ -819,14 +905,14 @@ EOF
     pass "lagoon/*.dockerfile: :${version#v}"
   else
     fail "lagoon/*.dockerfile still have $(echo "$tags" | tr '\n' ' ')"
-    return 0
+    return 1
   fi
 
   # The local site, if there is one, picks up the new code.
   if ! (cd "$dir" && ddev drush status --field=bootstrap 2>/dev/null) | grep -q Successful; then
     warn "no installed local site: skipped updb and cst"
   else
-    out=$(cd "$dir" && ddev drush updatedb -y 2>&1) || { fail "drush updatedb failed:"; printf '%s\n' "$out" | sed 's/^/          /'; return 0; }
+    out=$(cd "$dir" && ddev drush updatedb -y 2>&1) || { fail "drush updatedb failed:"; printf '%s\n' "$out" | sed 's/^/          /'; return 1; }
     if printf '%s\n' "$out" | grep -q 'No pending updates'; then
       pass "drush updatedb: no pending updates"
     else
@@ -842,16 +928,6 @@ EOF
       printf '%s\n' "$out" | sed 's/^/          /'
     fi
   fi
-
-  if [ "$RUN_CANARY" = 1 ]; then
-    if run_canary "$name" "$dir" </dev/null; then
-      pass "canary passed"
-    else
-      fail "canary failed"
-    fi
-  fi
-  BUMPED="$BUMPED
-  git -C ${dir#"$ROOT"/} add composer.lock lagoon && git -C ${dir#"$ROOT"/} commit -m \"Update the base image to $version.\""
 }
 
 RUN_CANARY=0
@@ -906,10 +982,172 @@ EOF
   fi
   if [ "$nfail" -gt 0 ]; then
     echo
-    echo "$nfail problem(s); Composer output is in $BUMP_LOG"
+    if [ -s "$BUMP_LOG" ]; then
+      echo "$nfail problem(s); Composer output is in $BUMP_LOG"
+    else
+      rm -f "$BUMP_LOG"
+      echo "$nfail problem(s)"
+    fi
     exit 1
   fi
   rm -f "$BUMP_LOG"
+}
+
+# ---------------------------------------------------------------------------
+# release
+
+cmd_release() {
+  local pr='' minor=0 yes=0 version='' dir=$ROOT/$BASE_NAME slug=$OWNER/$BASE_NAME
+  local head sha short out state base existing latest next x y z answer run_id kind
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --pr) [ $# -ge 2 ] || die "--pr needs a number"; pr=${2#\#}; shift 2 ;;
+      --pr=*) pr=${1#--pr=}; pr=${pr#\#}; shift ;;
+      --minor) minor=1; shift ;;
+      --to) [ $# -ge 2 ] || die "--to needs a version"; version=$2; shift 2 ;;
+      --to=*) version=${1#--to=}; shift ;;
+      -y|--yes) yes=1; shift ;;
+      -D|--dry-run) DRY_RUN=1; shift ;;
+      *) die "unknown release option: $1" ;;
+    esac
+  done
+  [ -z "$version" ] || [ "$minor" = 0 ] || die "--to and --minor don't go together"
+  is_checkout "$dir" || die "no base checkout at $dir"
+
+  step "What to release"
+  fetch "$dir" --tags || die "couldn't fetch the base from GitHub"
+  head=$(git -C "$dir" rev-parse -q --verify "origin/$RELEASE_BRANCH^{commit}") ||
+    die "the base has no origin/$RELEASE_BRANCH"
+
+  # Always the head of prodNN on GitHub, never a local branch. --pr checks
+  # that the head is that PR's merge.
+  if [ -n "$pr" ]; then
+    [[ $pr =~ ^[0-9]+$ ]] || die "--pr needs a pull request number, not $pr"
+    out=$(gh pr view "$pr" -R "$slug" --json state,baseRefName,mergeCommit \
+      --jq '[.state, .baseRefName, (.mergeCommit.oid // "-")] | @tsv' 2>/dev/null) ||
+      die "couldn't read PR #$pr"
+    IFS=$'\t' read -r state base sha <<<"$out"
+    [ "$state" = MERGED ] || die "PR #$pr is $state, not merged"
+    [ "$base" = "$RELEASE_BRANCH" ] || die "PR #$pr was merged into $base, not $RELEASE_BRANCH"
+    if [ "$sha" != "$head" ]; then
+      if git -C "$dir" merge-base --is-ancestor "$sha" "$head" 2>/dev/null; then
+        echo "origin/$RELEASE_BRANCH has commits after PR #$pr's merge:" >&2
+        git -C "$dir" log --oneline --no-decorate "$sha..$head" | sed 's/^/  /' >&2
+        die "release the branch head (leave out --pr) once you've checked them"
+      fi
+      die "PR #$pr's merge commit ${sha:0:7} isn't on origin/$RELEASE_BRANCH"
+    fi
+  else
+    sha=$head
+    pr=$(gh api "repos/$slug/commits/$sha/pulls" --jq "[.[] | select(.merged_at != null and .base.ref == \"$RELEASE_BRANCH\")][0].number // empty" 2>/dev/null || true)
+  fi
+  short=${sha:0:7}
+  if [ -n "$pr" ]; then
+    pass "origin/$RELEASE_BRANCH at $short, the merge of PR #$pr"
+  else
+    warn "origin/$RELEASE_BRANCH at $short isn't a merged pull request's commit"
+  fi
+  info "$(git -C "$dir" log -1 --format=%s "$sha")"
+  existing=$(git -C "$dir" tag --points-at "$sha" -l 'v*' | tr '\n' ' ' | sed 's/ $//')
+  [ -z "$existing" ] || die "$short is already released as $existing"
+
+  # The next version: a patch by default.
+  latest=$(latest_release)
+  if [ -n "$version" ]; then
+    next=v${version#v}
+  elif [ -z "$latest" ]; then
+    die "no v$MAJOR.x.y release yet: give the first one with --to v$MAJOR.0.0"
+  else
+    IFS=. read -r x y z <<<"${latest#v}"
+    if [ "$minor" = 1 ]; then next=v$x.$((y + 1)).0; else next=v$x.$y.$((z + 1)); fi
+  fi
+  [[ $next =~ ^v$MAJOR\.[0-9]+\.[0-9]+$ ]] ||
+    die "$next isn't a v$MAJOR.x.y version (release branch $RELEASE_BRANCH; the major must match it)"
+  ! git -C "$dir" rev-parse -q --verify "refs/tags/$next" >/dev/null || die "the tag $next already exists"
+  [ -z "$latest" ] || version_lt "$latest" "$next" || die "$next isn't newer than $latest"
+  pass "version $next (latest: ${latest:-none})"
+  if [ -n "$latest" ]; then
+    info "commits since $latest:"
+    git -C "$dir" log --oneline --no-decorate "$latest..$sha" | sed 's/^/          /'
+  fi
+
+  # The branch build on that commit must have passed.
+  out=$(gh run list -R "$slug" -w docker-build.yml -c "$sha" -e push --json headBranch,status,conclusion \
+    --jq "[.[] | select(.headBranch == \"$RELEASE_BRANCH\")][0] | [.status, (.conclusion // \"\")] | @tsv" 2>/dev/null || true)
+  state='' x=''
+  [ -z "$out" ] || IFS=$'\t' read -r state x <<<"$out"
+  if [ "$state" = completed ] && [ "$x" = success ]; then
+    pass "build-and-push passed on $short"
+  elif [ -z "$state" ]; then
+    die "no $RELEASE_BRANCH build for $short yet (https://github.com/$slug/actions)"
+  elif [ "$state" != completed ]; then
+    die "the $RELEASE_BRANCH build for $short is $state: wait for it"
+  else
+    die "the $RELEASE_BRANCH build for $short ended in $x: don't release it"
+  fi
+  if git -C "$dir" cat-file -e "$sha:$FLAG_FILE" 2>/dev/null; then
+    warn "$FLAG_FILE is in this commit, so the tag build's canary uses template $(git -C "$dir" show "$sha:$FLAG_FILE" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' | head -n 1)"
+  fi
+
+  if [ "$DRY_RUN" = 1 ]; then
+    echo
+    echo "Dry run: would tag $short as $next and push it. Nothing was changed."
+    [ "$nfail" = 0 ] || exit 1
+    return 0
+  fi
+  if [ "$yes" = 0 ]; then
+    [ -t 0 ] || die "no terminal to ask on: pass --yes to tag without asking"
+    printf '\nTag %s as %s and push it? A tag can'\''t be moved or deleted. [y/N] ' "$short" "$next"
+    read -r answer
+    case $answer in
+      y|Y|yes|YES) ;;
+      *) echo "Nothing was tagged."; exit 1 ;;
+    esac
+  fi
+
+  step "Tag"
+  git -C "$dir" tag -a "$next" -m "$next" "$sha"
+  if ! git -C "$dir" push -q origin "refs/tags/$next"; then
+    git -C "$dir" tag -d "$next" >/dev/null
+    die "pushing $next failed; the local tag was removed"
+  fi
+  pass "pushed $next ($short)"
+
+  step "Tag build"
+  run_id=
+  for _ in $(seq 1 24); do
+    run_id=$(gh run list -R "$slug" -w docker-build.yml -b "$next" -L 1 --json databaseId \
+      --jq '.[0].databaseId // empty' 2>/dev/null || true)
+    [ -n "$run_id" ] && break
+    sleep 5
+  done
+  if [ -z "$run_id" ]; then
+    fail "no build for $next after 2 minutes: check https://github.com/$slug/actions"
+    exit 1
+  fi
+  info "waiting for https://github.com/$slug/actions/runs/$run_id"
+  if gh run watch "$run_id" -R "$slug" --exit-status --compact -i 15 >/dev/null 2>&1; then
+    pass "the $next build passed"
+  else
+    fail "the $next build failed: fix it and release the next patch version (tags are immutable)"
+    exit 1
+  fi
+  if docker info >/dev/null 2>&1; then
+    for kind in cli nginx fpm; do
+      if docker manifest inspect "ghcr.io/$slug-$kind:${next#v}" >/dev/null 2>&1; then
+        pass "ghcr.io/$slug-$kind:${next#v} is published"
+      else
+        fail "ghcr.io/$slug-$kind:${next#v} isn't published"
+      fi
+    done
+  else
+    warn "Docker isn't running: the published images weren't checked"
+  fi
+
+  # shellcheck disable=SC2119  # sync with no options
+  cmd_sync
+  echo "Released $next. Next: scripts/boutique.sh bump --to $next --canary"
+  [ "$nfail" = 0 ] || exit 1
 }
 
 # ---------------------------------------------------------------------------
@@ -918,7 +1156,7 @@ command=${1:-help}
 [ $# -gt 0 ] && shift
 case $command in
   help|-h|--help) usage; exit 0 ;;
-  doctor|status|sync|canary|bump) ;;
+  doctor|status|sync|canary|bump|release) ;;
   *) usage >&2; exit 2 ;;
 esac
 
