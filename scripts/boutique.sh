@@ -98,6 +98,14 @@
 #                     template's PR check, a GitHub site's canary run).
 #     --no-canary     Skip the local canary.
 #     -D, --dry-run   Show what rollout would do.
+#   security          The fast path for a security fix: rerun it until it
+#                     says done. Each run works out where things are and does
+#                     the next steps: audit the released base; update
+#                     --security and commit (asks); pr --watch; STOP for you
+#                     to merge; release (asks); rollout --push --watch (asks);
+#                     STOP for you to merge the template PR; then a final
+#                     audit and the LAMP deploy steps for each site.
+#     -D, --dry-run   Show where things are and the next step.
 #   help              Show this help.
 #
 # Workspace:
@@ -2145,12 +2153,217 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# security
+
+# Runs another boutique command in this workspace.
+boutique() { BOUTIQUE_ROOT=$ROOT "$0" "$@"; }
+
+# y/N question $1 on the terminal; true for yes.
+confirm() {
+  local answer
+  [ -t 0 ] || die "no terminal to ask on: run security in a terminal"
+  printf '\n%s [y/N] ' "$1"
+  read -r answer
+  case $answer in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+# The release a child's committed lock uses: origin/prodNN for the template,
+# origin/<release branch> for a site.
+committed_base() {
+  local kind=$1 dir=$2 branch=$3 ref
+  if [ "$kind" = template ]; then ref=origin/$RELEASE_BRANCH; else ref=origin/$branch; fi
+  git -C "$dir" show "$ref:composer.lock" 2>/dev/null | awk -v pkg="\"$BASE_PACKAGE\"" '
+    $1 == "\"name\":" && $2 == pkg "," { found = 1; next }
+    found && $1 == "\"version\":" { gsub(/[",]/, "", $2); print $2; exit }'
+}
+
+# The open PR (number) from the working branch into prodNN in repo $1.
+open_pr() {
+  gh pr list -R "$1" --head "$WORK_BRANCH" --base "$RELEASE_BRANCH" --state open \
+    --json number --jq '.[0].number // empty' 2>/dev/null || true
+}
+
+# The manual LAMP deploy (the internal deployment wiki is the source of truth,
+# with the servers and accounts), for sites $@.
+lamp_steps() {
+  echo
+  echo "Deploy each site where it's hosted. On the YG LAMP servers, as the deploy"
+  echo "account, UAT first, then PROD (see the internal deployment wiki):"
+  echo "   1. drush config:status        must show no differences"
+  echo "   2. take a database snapshot"
+  echo "   3. git pull --ff-only"
+  echo "   4. composer install --no-dev --optimize-autoloader"
+  echo "   5. drush cache:rebuild"
+  echo "   6. drush updatedb"
+  echo "   7. drush config:import"
+  echo "   8. the config split            UAT only"
+  echo "   9. the theme build"
+  echo "  10. drush cache:rebuild"
+  echo "  11. smoke test"
+  echo "  The second PROD server runs steps 3, 4 and 9 only."
+  echo "Sites: $*"
+}
+
+cmd_security() {
+  local base=$ROOT/$BASE_NAME bslug=$OWNER/$BASE_NAME tslug=$OWNER/$TEMPLATE_NAME
+  local latest head ahead pr tpr subject log kind name dir remote branch v behind=() sites=() n
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -D|--dry-run) DRY_RUN=1; shift ;;
+      *) die "unknown security option: $1" ;;
+    esac
+  done
+  is_checkout "$base" || die "no base checkout at $base"
+  [ "$DRY_RUN" = 1 ] || need_docker
+
+  step "Where things are"
+  if [ "$DRY_RUN" = 1 ]; then
+    for dir in "$base" "$ROOT/$TEMPLATE_NAME"; do fetch "$dir" --tags || true; done
+  else
+    # Fast-forward the local branches past any merges first.
+    boutique sync >/dev/null 2>&1 || warn "sync reported a problem; run scripts/boutique.sh sync to see it"
+  fi
+  latest=$(latest_release)
+  head=$(git -C "$base" rev-parse -q --verify "origin/$RELEASE_BRANCH^{commit}") || die "the base has no origin/$RELEASE_BRANCH"
+  ahead=$(git -C "$base" rev-list --count "origin/$RELEASE_BRANCH..$WORK_BRANCH" 2>/dev/null || echo 0)
+  pr=$(open_pr "$bslug")
+  info "base: latest release ${latest:-none}; $RELEASE_BRANCH at ${head:0:7}${pr:+; PR #$pr open}"
+
+  # 1. A base PR in flight: wait for its check, then it's yours to merge.
+  if [ -n "$pr" ]; then
+    if [ "$DRY_RUN" = 1 ]; then
+      echo; echo "Next: base PR #$pr: wait for build-and-push, then you merge it."; return 0
+    fi
+    boutique pr --watch || true
+    echo
+    echo "STOP: approve and merge https://github.com/$bslug/pull/$pr, then run scripts/boutique.sh security again."
+    return 0
+  fi
+
+  # 2. Unmerged work on the base's working branch: open its PR.
+  if [ "$ahead" != 0 ]; then
+    info "$WORK_BRANCH has $ahead commit(s) not in $RELEASE_BRANCH:"
+    git -C "$base" log --oneline --no-decorate "origin/$RELEASE_BRANCH..$WORK_BRANCH" | sed 's/^/          /'
+    if [ "$DRY_RUN" = 1 ]; then
+      echo; echo "Next: push $WORK_BRANCH and open its PR (scripts/boutique.sh pr --watch)."; return 0
+    fi
+    boutique pr --watch || die "pr failed; fix that, then run security again"
+    echo
+    echo "STOP: approve and merge the base PR, then run scripts/boutique.sh security again."
+    return 0
+  fi
+
+  # 3. A merged change to what the images contain, not yet released.
+  if [ -n "$latest" ] && ! git -C "$base" diff --quiet "$latest" "$head" -- composer.json composer.lock patches \
+    Dockerfile.cli Dockerfile.php Dockerfile.nginx docker-compose.yml; then
+    info "$RELEASE_BRANCH has changes to the images since $latest"
+    if [ "$DRY_RUN" = 1 ]; then
+      echo; echo "Next: release it (scripts/boutique.sh release asks before tagging)."; return 0
+    fi
+    boutique release || die "release stopped; run security again when it's sorted"
+    latest=$(latest_release)
+  fi
+
+  # 4. Advisories in the released base: fix them on the working branch.
+  {
+    log=$(mktemp "${TMPDIR:-/tmp}/boutique-security.XXXXXX")
+    n=0
+    boutique audit --no-fetch base >"$log" 2>&1 || n=$?
+    if [ "$n" -gt 1 ]; then
+      cat "$log"; rm -f "$log"
+      die "the audit couldn't run"
+    fi
+    if [ "$n" = 1 ]; then
+      sed -n '/^REPOSITORY/,$p' "$log" | sed '/^$/q'
+      sed -n '/^Advisories:/,/^$/p' "$log"
+      rm -f "$log"
+      if [ "$DRY_RUN" = 1 ]; then
+        echo; echo "Next: fix them (scripts/boutique.sh update --security), commit, and open the base PR."; return 0
+      fi
+      log=$(mktemp "${TMPDIR:-/tmp}/boutique-security.XXXXXX")
+      if ! boutique update --security | tee "$log"; then
+        rm -f "$log"
+        die "update --security didn't finish cleanly; see above"
+      fi
+      subject=$(sed -n 's/.* commit -m "\(.*\)"$/\1/p' "$log" | tail -n 1)
+      rm -f "$log"
+      [ -n "$subject" ] || die "update changed nothing to commit"
+      if ! confirm "Commit the base's composer.lock as \"$subject\"?"; then
+        echo "Nothing was committed. Commit it yourself (or discard it), then run security again."
+        return 1
+      fi
+      if ! git -C "$base" add composer.lock || ! git -C "$base" commit -q -m "$subject"; then
+        die "git commit failed"
+      fi
+      pass "committed: $subject"
+      boutique pr --watch || die "pr failed; fix that, then run security again"
+      echo
+      echo "STOP: approve and merge the base PR, then run scripts/boutique.sh security again."
+      return 0
+    fi
+    rm -f "$log"
+    pass "base $latest: no advisories, Drupal core secure"
+  }
+
+  # 5. Children not yet on the release (the template's PR may be in flight).
+  tpr=$(open_pr "$tslug")
+  while IFS='	' read -r kind name dir remote branch <&3; do
+    [ "$kind" = base ] && continue
+    is_checkout "$dir" || { warn "$name: not checked out"; continue; }
+    [ "$kind" = site ] && sites+=("$name")
+    v=$(committed_base "$kind" "$dir" "$branch")
+    if [ "$v" = "$latest" ]; then
+      pass "$name: on $latest"
+    elif [ -n "$v" ] && version_lt "$latest" "$v"; then
+      warn "$name: on $v, newer than the base's latest release $latest"
+    elif [ "$kind" = template ] && [ -n "$tpr" ]; then
+      info "$name: PR #$tpr open (on ${v:-?} until it's merged)"
+    else
+      info "$name: on ${v:-?}"
+      behind+=("$name")
+    fi
+  done 3<<EOF
+$REPOS
+EOF
+
+  if [ ${#behind[@]} -gt 0 ]; then
+    if [ "$DRY_RUN" = 1 ]; then
+      echo; echo "Next: roll $latest out to $(join_and "${behind[@]}") (scripts/boutique.sh rollout --push --watch)."; return 0
+    fi
+    if ! confirm "Bump, test, commit and push $(join_and "${behind[@]}") to $latest?"; then
+      echo "Nothing was rolled out."
+      return 1
+    fi
+    boutique rollout --push --watch "${behind[@]}" || warn "rollout reported problems; see above"
+    tpr=$(open_pr "$tslug")
+  fi
+  if [ -n "$tpr" ]; then
+    if [ "$DRY_RUN" = 1 ]; then
+      echo; echo "Next: you merge the template's PR #$tpr once its canary passes."; return 0
+    fi
+    echo
+    echo "STOP: merge https://github.com/$tslug/pull/$tpr once its canary passes, then run scripts/boutique.sh security again."
+    return 0
+  fi
+
+  # 6. Everything on the release: the final check, and what's left by hand.
+  if [ "$DRY_RUN" = 1 ]; then
+    echo; echo "Next: nothing: everything is on $latest. (Run without -D for the final audit.)"; return 0
+  fi
+  echo
+  boutique audit --no-fetch || { echo; echo "The final audit found problems; see above."; return 1; }
+  echo
+  echo "Done: the base, the template and every site are on $latest."
+  [ ${#sites[@]} -eq 0 ] || lamp_steps "${sites[@]}"
+}
+
+# ---------------------------------------------------------------------------
 
 command=${1:-help}
 [ $# -gt 0 ] && shift
 case $command in
   help|-h|--help) usage; exit 0 ;;
-  doctor|status|sync|canary|bump|release|audit|update|pr|rollout) ;;
+  doctor|status|sync|canary|bump|release|audit|update|pr|rollout|security) ;;
   *) usage >&2; exit 2 ;;
 esac
 

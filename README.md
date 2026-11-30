@@ -24,6 +24,7 @@ eServices for Citizens [eservices@yukon.ca](mailto:eservices@yukon.ca)
 - [Maintaining the base image](#maintaining-the-base-image)
   - [Maintenance commands](#maintenance-commands)
   - [Branches, versions and releases](#branches-versions-and-releases)
+  - [Urgent security fixes](#urgent-security-fixes)
   - [Updating core or modules within a major version](#updating-core-or-modules-within-a-major-version)
   - [Adding or removing a standard module](#adding-or-removing-a-standard-module)
   - [Adding or changing a patch](#adding-or-changing-a-patch)
@@ -205,6 +206,7 @@ git fails rather than prompting.
 | `boutique.sh update [core] [PACKAGE...]` | Updates the base's `composer.lock` on its working branch (fast-forwarded to `prodNN` first): Drupal core and/or named packages, with their dependencies, in the base's DDEV project. It lists what moved, refuses major versions, audits the new lock (what it fixes and what remains), runs the canary on the template's working tree, and prints the commit command with a draft message such as "Update Drupal core to 11.4.14, Symfony and Twig for SA-CORE-2026-017, 018 and 019." With `--security` it also updates every package with an advisory (and core if it's insecure), and fails if any advisory remains. It never commits. |
 | `boutique.sh pr [base\|template]` | Pushes the working branch of the base (the default) or the template and opens its pull request into `prodNN`, titled from the commit (or `--title` for several), or pushes to the one already open. The branch must contain `prodNN` (run `sync` first); it never force-pushes. With `--watch` it waits for the required check (`build-and-push` or `canary`) and says whether the pull request is ready to merge. |
 | `boutique.sh rollout [REPO...]` | Moves the template and every site (or the named ones) to a base release in one go: `bump` with the canary for each, then with `--commit` one commit per change (the base image, MariaDB), and with `--push` each site's release branch pushed and the template's pull request opened (as `pr` does). `--watch` then waits for each repository's CI. It prints one line per repository and is safe to rerun: a repository already on the release with unpushed commits gets pushed. Sites on internal GitLab have no CI, so the local canary is their test. |
+| `boutique.sh security` | The fast path for a security fix (see [Urgent security fixes](#urgent-security-fixes)): rerun it until it says done. Each run works out where things are and does the next steps, asking before it commits, tags or rolls out, and stopping for you to merge the base pull request and then the template's. |
 
 Each command's options are in [boutique.sh](#boutiquesh) under
 [Script reference](#script-reference).
@@ -286,6 +288,36 @@ Versions follow semantic versioning: a patch release (`v11.3.1`) for updates
 and fixes, a minor release (`v11.4.0`) for added modules or other new
 capabilities. Tags can't be moved or deleted; to fix a bad release, release the
 next version.
+
+### Urgent security fixes
+
+When the [security audit](#security-measures) opens an issue, or drupal.org
+publishes an advisory for core or a base module:
+
+```bash
+scripts/boutique.sh security -D   # where things are and the next step
+scripts/boutique.sh security      # rerun until it says done
+```
+
+Each run picks up where the last one stopped:
+
+1. `audit` of the released base. If there's nothing to fix and every site is
+   on the latest release, it says so and stops.
+2. `update --security` on the working branch: updates what's vulnerable (and
+   core if it's insecure), audits the result and runs the canary. It asks
+   before committing, with a drafted message such as "Update Drupal core to
+   11.4.14, Symfony and Twig for SA-CORE-2026-017, 018 and 019."
+3. `pr --watch`, then it **stops for you to approve and merge** the pull
+   request.
+4. `release` (it asks before tagging), then `rollout --push --watch` for the
+   template and every site still on an older release (it asks first).
+5. It **stops for you to merge** the template's pull request.
+6. A final `audit` of everything, and the LAMP deploy steps for each site.
+
+Most of the time is CI (about 10 minutes each for the base pull request, the
+tag build, the template's pull request and each site). Composer won't update
+anything else while the lock has an insecure core, so other updates wait for
+the security release.
 
 ### Updating core or modules within a major version
 
@@ -447,6 +479,7 @@ scripts/boutique.sh <command> [options]
 | `update [core] [PACKAGE...]` | Update the base's `composer.lock` on its working branch (fast-forwarded to `prodNN` first): Drupal core (`core`) and/or the named packages, with their dependencies, in the base's DDEV project. Lists what moved, refuses major versions, audits the new lock, checks core against drupal.org, runs the canary on the template's working tree, and prints the commit command with a draft message. Never commits. |
 | `pr [base\|template]` | Push the working branch (`eservices/prepare-prodNN`) of the base (the default) or the template and open its PR into `prodNN`, or push to the PR already open. It must contain `prodNN` (run `sync` first). Never force-pushes. |
 | `rollout [REPO...]` | Bump each REPO (as for `canary`) to a base release with the canary, then optionally commit and push: a site to its release branch, the template through its PR. One line per repository. Safe to rerun: with `--push`, a repository already on the release but with unpushed commits is pushed. |
+| `security` | The fast path for a security fix: rerun it until it says done. Each run works out where things are and does the next steps: audit the released base; `update --security` and commit (asks); `pr --watch`; STOP for you to merge; `release` (asks); `rollout --push --watch` (asks); STOP for you to merge the template PR; then a final audit and the LAMP deploy steps for each site. |
 | `help` | Show the help. |
 
 | Command | Option | What it does |
@@ -478,6 +511,7 @@ scripts/boutique.sh <command> [options]
 | `rollout` | `--watch` | After pushing, wait for each repository's CI (the template's PR check, a GitHub site's canary run). |
 | `rollout` | `--no-canary` | Skip the local canary. |
 | `rollout` | `-D`, `--dry-run` | Show what `rollout` would do. |
+| `security` | `-D`, `--dry-run` | Show where things are and the next step. |
 
 **Credentials.** GitHub API calls use the GitHub CLI's sign-in
 (`gh auth login`). git over HTTPS needs a credential helper
@@ -674,7 +708,7 @@ the [MIT License](LICENSE).
   branches has finished. Those branches still use action tags, so their
   builds would fail until they're updated from `prodNN`. The release and
   working branches are pinned, and the template already requires it.
-- **Finish `scripts/boutique.sh`:** `security`, then `flag` (set and
+- **Finish `scripts/boutique.sh`:** `flag` (set and
   clear `.github/canary-template-ref`); and run shellcheck on the scripts in
   CI (`canary.sh` has a few info-level notes to clear first).
 - **Retire the Drupal 10 line.** Once its sites have moved to `prod10` (`:10.x`)
