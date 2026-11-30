@@ -1,0 +1,35 @@
+name: Shellcheck
+
+# Lints the shell scripts (scripts/*.sh) with shellcheck at its default
+# severity, so warnings and info-level notes fail the check. The image is
+# pinned by digest, like the actions; bump both together. Locally:
+#   docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 scripts/*.sh
+
+on:
+  push:
+    branches: [ prod, 'prod[0-9]*' ]
+    paths: [ 'scripts/**', '.github/workflows/shellcheck.yml' ]
+  pull_request:
+    branches: [ prod, 'prod[0-9]*' ]
+    paths: [ 'scripts/**', '.github/workflows/shellcheck.yml' ]
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # shell: bash sets pipefail, so shellcheck's exit status fails the step.
+      # sed turns its findings into annotations on the PR's changed files.
+      - name: Shellcheck
+        shell: bash
+        run: |
+          docker run --rm -v "$PWD:/mnt" -w /mnt \
+            koalaman/shellcheck@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb \
+            --format=gcc scripts/*.sh |
+            sed -E 's/^([^:]+):([0-9]+):([0-9]+): (error|warning|note): (.*)$/::\4 file=\1,line=\2,col=\3::\5/; s/^::note /::notice /'

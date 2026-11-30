@@ -99,6 +99,7 @@ are kept only for sites not yet on Drupal 11 and will be decommissioned.
 - `.github/workflows/docker-build.yml`: builds, tests and publishes the images.
 - `.github/workflows/security-audit.yml`: checks the base's and the template's
   `composer.lock` for security advisories every six hours, and opens an issue.
+- `.github/workflows/shellcheck.yml`: lints `scripts/*.sh` when they change.
 - `.github/dependabot.yml`: weekly update pull requests.
 - `.ddev/`: a DDEV project for working on the base.
 
@@ -207,6 +208,7 @@ git fails rather than prompting.
 | `boutique.sh pr [base\|template]` | Pushes the working branch of the base (the default) or the template and opens its pull request into `prodNN`, titled from the commit (or `--title` for several), or pushes to the one already open. The branch must contain `prodNN` (run `sync` first); it never force-pushes. With `--watch` it waits for the required check (`build-and-push` or `canary`) and says whether the pull request is ready to merge. |
 | `boutique.sh rollout [REPO...]` | Moves the template and every site (or the named ones) to a base release in one go: `bump` with the canary for each, then with `--commit` one commit per change (the base image, MariaDB), and with `--push` each site's release branch pushed and the template's pull request opened (as `pr` does). `--watch` then waits for each repository's CI. It prints one line per repository and is safe to rerun: a repository already on the release with unpushed commits gets pushed. Sites on internal GitLab have no CI, so the local canary is their test. |
 | `boutique.sh security` | The fast path for a security fix (see [Urgent security fixes](#urgent-security-fixes)): rerun it until it says done. Each run works out where things are and does the next steps, asking before it commits, tags or rolls out, and stopping for you to merge the base pull request and then the template's. |
+| `boutique.sh flag [show\|set [BRANCH]\|clear]` | Sets or clears `.github/canary-template-ref`, the template branch the base canary tests while a base change needs template work that isn't merged yet (see [Adding or removing a standard module](#adding-or-removing-a-standard-module)). `show` (the default) says whether it's set on `prodNN` and whether that template branch is merged yet, so the file can go. `set` writes it in the base working tree (default: the template's `eservices/prepare-prodNN`, which must be on GitHub); `clear` removes it. It prints the commit command and never commits. |
 
 Each command's options are in [boutique.sh](#boutiquesh) under
 [Script reference](#script-reference).
@@ -355,15 +357,18 @@ the base and the template change together:
 2. Template: enable and configure the module on its working branch and push
    it (no pull request yet).
 3. Point the base canary at that branch: in the base pull request, add a file
-   `.github/canary-template-ref` holding the branch name
-   (`echo eservices/prepare-prod11 > .github/canary-template-ref`). CI then
-   tests the pull request, the merge and the release tag against that template
-   branch, and warns that the file is there.
+   `.github/canary-template-ref` holding the branch name, with
+   `scripts/boutique.sh flag set` (it defaults to the template's
+   `eservices/prepare-prod11` and checks it's on GitHub). CI then tests the
+   pull request, the merge and the release tag against that template branch,
+   and warns that the file is there.
 4. Open the base pull request, merge it and tag a minor release.
 5. Update the template to the release, open its pull request and merge it.
-6. Remove `.github/canary-template-ref` in the next base pull request (there's
-   no need to release for it), so the canary goes back to template `prodNN`.
-   Until then, every base build tests against the working branch.
+6. Remove `.github/canary-template-ref` in the next base pull request
+   (`scripts/boutique.sh flag clear`; there's no need to release for it), so
+   the canary goes back to template `prodNN`. Until then, every base build
+   tests against the working branch. `scripts/boutique.sh flag` says when the
+   template branch is merged, and `status` notes the file while it's set.
 
 Anyone who can merge into `prodNN` (maintainers and administrators) can add
 and remove the file; see [Testing with the canary](#testing-with-the-canary).
@@ -480,6 +485,7 @@ scripts/boutique.sh <command> [options]
 | `pr [base\|template]` | Push the working branch (`eservices/prepare-prodNN`) of the base (the default) or the template and open its PR into `prodNN`, or push to the PR already open. It must contain `prodNN` (run `sync` first). Never force-pushes. |
 | `rollout [REPO...]` | Bump each REPO (as for `canary`) to a base release with the canary, then optionally commit and push: a site to its release branch, the template through its PR. One line per repository. Safe to rerun: with `--push`, a repository already on the release but with unpushed commits is pushed. |
 | `security` | The fast path for a security fix: rerun it until it says done. Each run works out where things are and does the next steps: audit the released base; `update --security` and commit (asks); `pr --watch`; STOP for you to merge; `release` (asks); `rollout --push --watch` (asks); STOP for you to merge the template PR; then a final audit and the LAMP deploy steps for each site. |
+| `flag [show\|set [BRANCH]\|clear]` | The template branch the base canary tests (`.github/canary-template-ref`). `show` (the default) says whether it's set on `prodNN` and whether that template branch is merged; `set` writes the file in the base working tree (default BRANCH: the template's `eservices/prepare-prodNN`, which must be on GitHub); `clear` removes it. Never commits. |
 | `help` | Show the help. |
 
 | Command | Option | What it does |
@@ -512,6 +518,7 @@ scripts/boutique.sh <command> [options]
 | `rollout` | `--no-canary` | Skip the local canary. |
 | `rollout` | `-D`, `--dry-run` | Show what `rollout` would do. |
 | `security` | `-D`, `--dry-run` | Show where things are and the next step. |
+| `flag` | `-D`, `--dry-run` | Show what `flag` would do. |
 
 **Credentials.** GitHub API calls use the GitHub CLI's sign-in
 (`gh auth login`). git over HTTPS needs a credential helper
@@ -678,7 +685,10 @@ should keep these measures.
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Changes go through pull requests into
-`prodNN`.
+`prodNN`. The scripts must pass shellcheck (CI checks them; locally:
+`docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 scripts/*.sh`)
+and run in Bash 3.2, the macOS default (`/bin/bash -n scripts/*.sh` checks
+that they parse).
 
 ### Roles
 
@@ -708,9 +718,6 @@ the [MIT License](LICENSE).
   branches has finished. Those branches still use action tags, so their
   builds would fail until they're updated from `prodNN`. The release and
   working branches are pinned, and the template already requires it.
-- **Finish `scripts/boutique.sh`:** `flag` (set and
-  clear `.github/canary-template-ref`); and run shellcheck on the scripts in
-  CI (`canary.sh` has a few info-level notes to clear first).
 - **Retire the Drupal 10 line.** Once its sites have moved to `prod10` (`:10.x`)
   or `prod11`, stop publishing `:latest` from `prod` and freeze the branch.
 - **Share more than modules.** Decide how shared configuration reaches sites

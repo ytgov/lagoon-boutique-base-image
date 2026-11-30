@@ -106,6 +106,16 @@
 #                     STOP for you to merge the template PR; then a final
 #                     audit and the LAMP deploy steps for each site.
 #     -D, --dry-run   Show where things are and the next step.
+#   flag [show | set [BRANCH] | clear]
+#                     The template branch the base canary tests
+#                     (.github/canary-template-ref), for a base change that
+#                     needs template work that isn't merged yet. show (the
+#                     default) says whether it's set on prodNN and whether
+#                     that template branch is merged (so it can go). set
+#                     writes the file in the base working tree (default
+#                     BRANCH: the template's eservices/prepare-prodNN, which
+#                     must be on GitHub); clear removes it. Never commits.
+#     -D, --dry-run   Show what flag would do.
 #   help              Show this help.
 #
 # Workspace:
@@ -303,6 +313,19 @@ compose_mariadb() {
 }
 
 # The latest vMAJOR.x.y tag in the base checkout.
+# The template branch named in $FLAG_FILE: in DIR's commit REV, or in its
+# working tree when REV is empty. Empty when the file isn't there.
+flag_value() {
+  local content
+  if [ -n "$2" ]; then
+    content=$(git -C "$1" show "$2:$FLAG_FILE" 2>/dev/null) || return 0
+  else
+    [ -f "$1/$FLAG_FILE" ] || return 0
+    content=$(cat "$1/$FLAG_FILE")
+  fi
+  sed -e 's/[[:space:]]//g' -e '/^#/d' -e '/^$/d' <<<"$content" | sed -n 1p
+}
+
 latest_release() {
   [ -d "$ROOT/$BASE_NAME/.git" ] || return 0
   git -C "$ROOT/$BASE_NAME" tag -l "v$MAJOR.*" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' |
@@ -536,7 +559,7 @@ $name: origin/$branch has $unreleased commit(s) since $latest"
       fi
       if git -C "$dir" cat-file -e "origin/$branch:$FLAG_FILE" 2>/dev/null; then
         notes="$notes
-$name: $FLAG_FILE is set on origin/$branch ($(git -C "$dir" show "origin/$branch:$FLAG_FILE" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' | head -n 1 || true))"
+$name: $FLAG_FILE is set on origin/$branch ($(flag_value "$dir" "origin/$branch"); see scripts/boutique.sh flag)"
       fi
       if [ -f "$dir/$FLAG_FILE" ] && [ "$current" != "$branch" ]; then
         notes="$notes
@@ -1202,7 +1225,7 @@ cmd_release() {
     die "the $RELEASE_BRANCH build for $short ended in $x: don't release it"
   fi
   if git -C "$dir" cat-file -e "$sha:$FLAG_FILE" 2>/dev/null; then
-    warn "$FLAG_FILE is in this commit, so the tag build's canary uses template $(git -C "$dir" show "$sha:$FLAG_FILE" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' | head -n 1)"
+    warn "$FLAG_FILE is in this commit, so the tag build's canary uses template $(flag_value "$dir" "$sha")"
   fi
 
   if [ "$DRY_RUN" = 1 ]; then
@@ -1835,7 +1858,7 @@ cmd_pr() {
     warn "uncommitted changes in the working tree aren't part of the PR"
   fi
   if git -C "$dir" cat-file -e "$WORK_BRANCH:$FLAG_FILE" 2>/dev/null; then
-    warn "$FLAG_FILE is set: the PR's canary uses template $(git -C "$dir" show "$WORK_BRANCH:$FLAG_FILE" | grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' | head -n 1)"
+    warn "$FLAG_FILE is set: the PR's canary uses template $(flag_value "$dir" "$WORK_BRANCH")"
   fi
 
   existing=$(gh pr list -R "$slug" --head "$WORK_BRANCH" --base "$RELEASE_BRANCH" --state open \
@@ -2358,12 +2381,122 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# flag: the template branch the base canary tests ($FLAG_FILE), for a base
+# change that needs template work that isn't merged yet.
+
+# Whether template branch $1 on GitHub is already in its release branch.
+template_merged() {
+  git -C "$ROOT/$TEMPLATE_NAME" merge-base --is-ancestor "origin/$1" "origin/$RELEASE_BRANCH"
+}
+
+cmd_flag() {
+  local action=show ref='' dir=$ROOT/$BASE_NAME tdir=$ROOT/$TEMPLATE_NAME
+  local rel cur work origin changed
+  while [ $# -gt 0 ]; do
+    case $1 in
+      show|set|clear) action=$1; shift ;;
+      -D|--dry-run) DRY_RUN=1; shift ;;
+      -*) die "unknown flag option: $1" ;;
+      *)
+        if [ "$action" != set ] || [ -n "$ref" ]; then die "usage: flag [show | set [BRANCH] | clear] [-D]"; fi
+        ref=$1; shift ;;
+    esac
+  done
+  is_checkout "$dir" || die "no base checkout at $dir"
+  is_checkout "$tdir" || die "no template checkout at $tdir"
+  rel=${dir#"$ROOT"/}
+  fetch "$dir" || die "couldn't fetch $BASE_NAME"
+  fetch "$tdir" || die "couldn't fetch $TEMPLATE_NAME"
+  cur=$(current_branch "$dir")
+  work=$(flag_value "$dir" '')
+  origin=$(flag_value "$dir" "origin/$RELEASE_BRANCH")
+  changed=$(git -C "$dir" status --porcelain -- "$FLAG_FILE")
+
+  step "Canary template branch ($FLAG_FILE)"
+  if [ -n "$origin" ]; then
+    info "origin/$RELEASE_BRANCH: template $origin (every base build tests it)"
+  else
+    info "origin/$RELEASE_BRANCH: not set (base builds test template $RELEASE_BRANCH)"
+  fi
+  if [ "$work" != "$origin" ] || [ -n "$changed" ]; then
+    info "working tree ($cur): ${work:-not set}${changed:+ (uncommitted)}"
+  fi
+
+  case $action in
+    show)
+      [ -n "$origin" ] || return 0
+      if ! has_ref "$tdir" "origin/$origin"; then
+        warn "template $origin isn't on GitHub: base builds fail at the canary"
+      elif template_merged "$origin"; then
+        warn "template $origin is merged into $RELEASE_BRANCH: clear the flag (scripts/boutique.sh flag clear) in the next base PR"
+      else
+        info "template $origin isn't merged into $RELEASE_BRANCH yet: keep the flag until it is"
+      fi
+      ;;
+
+    set)
+      ref=${ref:-$WORK_BRANCH}
+      [ "$ref" != "$RELEASE_BRANCH" ] || die "$RELEASE_BRANCH is what the canary tests anyway: use flag clear"
+      [ "$cur" = "$WORK_BRANCH" ] || die "the base is on $cur: switch to $WORK_BRANCH first"
+      has_ref "$tdir" "origin/$ref" ||
+        die "template $ref isn't on GitHub: push it first, without a PR (git -C ${tdir#"$ROOT"/} push origin $ref)"
+      if has_ref "$tdir" "refs/heads/$ref" &&
+        [ "$(git -C "$tdir" rev-list --count "origin/$ref..$ref")" != 0 ]; then
+        warn "the template's local $ref has commits that aren't on GitHub; the canary tests GitHub's"
+      fi
+      if template_merged "$ref"; then
+        warn "template $ref has nothing that isn't in $RELEASE_BRANCH: push the template change first"
+      fi
+      if [ "$work" = "$ref" ]; then
+        pass "already set to $ref"
+      elif [ "$DRY_RUN" = 1 ]; then
+        echo; echo "Dry run: would set $FLAG_FILE to $ref. Nothing was changed."; return 0
+      else
+        mkdir -p "$dir/.github"
+        printf '%s\n' \
+          "# The template branch the base canary tests while a base change needs" \
+          "# template work that isn't merged yet. Remove this file in the next base" \
+          "# pull request once the template change is merged (scripts/boutique.sh flag clear)." \
+          "$ref" >"$dir/$FLAG_FILE"
+        pass "set to $ref"
+      fi
+      [ -n "$(git -C "$dir" status --porcelain -- "$FLAG_FILE")" ] || return 0
+      echo
+      echo "Nothing is committed. Commit it with the base change, in the same PR:"
+      echo "  git -C $rel add $FLAG_FILE && git -C $rel commit -m \"Test the canary against template $ref.\""
+      echo "The PR, merge and tag builds then test template $ref (CI warns while the file is there)."
+      ;;
+
+    clear)
+      [ "$cur" = "$WORK_BRANCH" ] || die "the base is on $cur: switch to $WORK_BRANCH first"
+      if [ -f "$dir/$FLAG_FILE" ]; then
+        if [ -n "$work" ] && has_ref "$tdir" "origin/$work" && ! template_merged "$work"; then
+          warn "template $work isn't merged into $RELEASE_BRANCH yet: base builds may fail at the canary until it is"
+        fi
+        if [ "$DRY_RUN" = 1 ]; then
+          echo; echo "Dry run: would remove $FLAG_FILE. Nothing was changed."; return 0
+        fi
+        rm "$dir/$FLAG_FILE"
+        pass "removed"
+      else
+        pass "not set in the working tree"
+      fi
+      [ -n "$(git -C "$dir" status --porcelain -- "$FLAG_FILE")" ] || return 0
+      echo
+      echo "Nothing is committed. Commit it (no release is needed for this alone), then open the PR:"
+      echo "  git -C $rel add $FLAG_FILE && git -C $rel commit -m \"Test the canary against template $RELEASE_BRANCH again.\""
+      echo "  scripts/boutique.sh pr --watch"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
 
 command=${1:-help}
 [ $# -gt 0 ] && shift
 case $command in
   help|-h|--help) usage; exit 0 ;;
-  doctor|status|sync|canary|bump|release|audit|update|pr|rollout|security) ;;
+  doctor|status|sync|canary|bump|release|audit|update|pr|rollout|security|flag) ;;
   *) usage >&2; exit 2 ;;
 esac
 

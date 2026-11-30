@@ -89,6 +89,12 @@ fail() {
   - $*"
 }
 
+# Its argument's words on one line, separated by single spaces.
+words() {
+  tr -s '[:space:]' ' ' <<<"$*" | sed 's/^ //; s/ $//'
+}
+
+# shellcheck disable=SC2317 # Called by the EXIT trap.
 cleanup() {
   if [ -n "$server" ]; then
     docker rm -f "$server" >/dev/null 2>&1 || true
@@ -355,7 +361,7 @@ elif drush_capture pm:list --status=enabled --type=module --field=name; then
     printf '%s\n' "$out" | grep -qx "$module" || missing="$missing $module"
   done
   if [ -z "$missing" ]; then
-    pass "All $(echo $base_modules | wc -w | tr -d ' ') base modules are enabled by the template's config"
+    pass "All $(wc -w <<<"$base_modules" | tr -d ' ') base modules are enabled by the template's config"
   else
     fail "Base modules not enabled by the template's config:$missing"
   fi
@@ -364,13 +370,13 @@ else
 fi
 
 if drush_capture updatedb:status --format=list; then
-  [ -z "$out" ] && pass "No pending database updates" || fail "Pending database updates: $(echo $out)"
+  if [ -z "$out" ]; then pass "No pending database updates"; else fail "Pending database updates: $(words "$out")"; fi
 else
   fail "drush updatedb:status failed"
 fi
 
 if drush_capture config:status --format=list; then
-  [ -z "$out" ] && pass "Active config matches config/sync" || fail "Config differs from config/sync: $(echo $out)"
+  if [ -z "$out" ]; then pass "Active config matches config/sync"; else fail "Config differs from config/sync: $(words "$out")"; fi
 else
   fail "drush config:status failed"
 fi
@@ -392,7 +398,7 @@ fi
 # Connect clients send none. openid_connect 3.x gives new clients "login".
 oidc_prompts=$(awk '/^  prompt:/ && !/prompt: *(\{ *\}|\[ *\])$/ { sub("^config/sync/", "", FILENAME); print FILENAME }' config/sync/openid_connect.client.*.yml 2>/dev/null || true)
 if [ -n "$oidc_prompts" ]; then
-  fail "OpenID Connect clients with a prompt (MyYukon and Entra ID need none): $(echo $oidc_prompts)"
+  fail "OpenID Connect clients with a prompt (MyYukon and Entra ID need none): $(words "$oidc_prompts")"
 elif [ -n "$oidc_values" ]; then
   pass "OpenID Connect clients send no prompt"
 fi
@@ -411,7 +417,7 @@ if [ -n "$oidc_values" ]; then
 fi
 
 if drush_capture core:requirements --severity=2 --field=title; then
-  [ -z "$out" ] && pass "No errors in the status report" || fail "Status report errors: $out"
+  if [ -z "$out" ]; then pass "No errors in the status report"; else fail "Status report errors: $out"; fi
 else
   fail "drush core:requirements failed"
 fi
@@ -483,8 +489,8 @@ http_check /canary-page-that-does-not-exist 404
 
 # After the HTTP checks, so errors from serving pages are caught too.
 if drush_capture watchdog:show --severity-min=Error --count=20 --field=message; then
-  [ -z "$out" ] && pass "No errors in the Drupal log" || fail "Drupal log errors:
-$out"
+  if [ -z "$out" ]; then pass "No errors in the Drupal log"; else fail "Drupal log errors:
+$out"; fi
 else
   fail "drush watchdog:show failed"
 fi
