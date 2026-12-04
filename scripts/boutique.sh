@@ -2255,7 +2255,7 @@ cmd_security() {
   # 1. A base PR in flight: wait for its check, then it's yours to merge.
   if [ -n "$pr" ]; then
     if [ "$DRY_RUN" = 1 ]; then
-      echo; echo "Next: base PR #$pr: wait for build-and-push, then you merge it."; return 0
+      echo; echo "Next: scripts/boutique.sh security waits for base PR #$pr's build-and-push, then stops for you to merge it."; return 0
     fi
     boutique pr --watch || true
     echo
@@ -2268,7 +2268,7 @@ cmd_security() {
     info "$WORK_BRANCH has $ahead commit(s) not in $RELEASE_BRANCH:"
     git -C "$base" log --oneline --no-decorate "origin/$RELEASE_BRANCH..$WORK_BRANCH" | sed 's/^/          /'
     if [ "$DRY_RUN" = 1 ]; then
-      echo; echo "Next: push $WORK_BRANCH and open its PR (scripts/boutique.sh pr --watch)."; return 0
+      echo; echo "Next: scripts/boutique.sh security pushes $WORK_BRANCH, opens its PR and waits for build-and-push, then stops for you to merge it."; return 0
     fi
     boutique pr --watch || die "pr failed; fix that, then run security again"
     echo
@@ -2281,7 +2281,7 @@ cmd_security() {
     Dockerfile.cli Dockerfile.php Dockerfile.nginx docker-compose.yml; then
     info "$RELEASE_BRANCH has changes to the images since $latest"
     if [ "$DRY_RUN" = 1 ]; then
-      echo; echo "Next: release it (scripts/boutique.sh release asks before tagging)."; return 0
+      echo; echo "Next: scripts/boutique.sh security releases it (it asks before tagging)."; return 0
     fi
     boutique release || die "release stopped; run security again when it's sorted"
     latest=$(latest_release)
@@ -2301,7 +2301,7 @@ cmd_security() {
       sed -n '/^Advisories:/,/^$/p' "$log"
       rm -f "$log"
       if [ "$DRY_RUN" = 1 ]; then
-        echo; echo "Next: fix them (scripts/boutique.sh update --security), commit, and open the base PR."; return 0
+        echo; echo "Next: scripts/boutique.sh security updates them with the canary, asks before committing, and opens the base PR."; return 0
       fi
       log=$(mktemp "${TMPDIR:-/tmp}/boutique-security.XXXXXX")
       if ! boutique update --security | tee "$log"; then
@@ -2351,7 +2351,7 @@ EOF
 
   if [ ${#behind[@]} -gt 0 ]; then
     if [ "$DRY_RUN" = 1 ]; then
-      echo; echo "Next: roll $latest out to $(join_and "${behind[@]}") (scripts/boutique.sh rollout --push --watch)."; return 0
+      echo; echo "Next: scripts/boutique.sh security rolls $latest out to $(join_and "${behind[@]}") (it asks first)."; return 0
     fi
     if ! confirm "Bump, test, commit and push $(join_and "${behind[@]}") to $latest?"; then
       echo "Nothing was rolled out."
@@ -2362,7 +2362,7 @@ EOF
   fi
   if [ -n "$tpr" ]; then
     if [ "$DRY_RUN" = 1 ]; then
-      echo; echo "Next: you merge the template's PR #$tpr once its canary passes."; return 0
+      echo; echo "Next: you merge the template's PR #$tpr once its canary passes, then run scripts/boutique.sh security again."; return 0
     fi
     echo
     echo "STOP: merge https://github.com/$tslug/pull/$tpr once its canary passes, then run scripts/boutique.sh security again."

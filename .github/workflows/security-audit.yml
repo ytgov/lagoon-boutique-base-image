@@ -8,13 +8,15 @@ name: Security audit
 # the watchers and whoever last changed this schedule. When everything is
 # clean again, it closes the issue.
 #
-# Drupal security advisories usually come out on Wednesdays; running every six
-# hours catches one the same day. Each run takes about a minute. GitHub turns
+# Runs once a day at 02:07 Yukon time (09:07 UTC; Yukon is UTC-7 all year),
+# so an advisory published during the day (drupal.org's usually come out on
+# Wednesdays) is reported by the next morning. Each run takes about a minute.
+# Run it by hand from the Actions tab for an immediate check. GitHub turns
 # scheduled workflows off after 60 days without activity in the repository.
 
 on:
   schedule:
-    - cron: '23 */6 * * *'
+    - cron: '7 9 * * *'
   workflow_dispatch:
 
 permissions:
@@ -88,7 +90,7 @@ jobs:
           {
             echo "The scheduled security audit found advisories in the \`composer.lock\` on \`$BRANCH\` (base and template), or an insecure Drupal core."
             echo
-            echo "Last checked: $(date -u '+%Y-%m-%d %H:%M UTC') ([audit run]($RUN_URL)). Run \`scripts/boutique.sh audit\` locally to include the sites."
+            echo "Last checked: $(date -u '+%Y-%m-%d %H:%M UTC') ([audit run]($RUN_URL)). Fix it with \`scripts/boutique.sh security\` (see the README's \"Urgent security fixes\"); \`scripts/boutique.sh audit\` includes the sites."
             echo
             echo '```'
             cat report.txt
