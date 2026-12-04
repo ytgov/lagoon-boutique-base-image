@@ -6,7 +6,8 @@ name: Security audit
 # `scripts/boutique.sh audit`. When something is found, it opens (or updates)
 # an issue titled "Security advisories on prodNN" and fails, so GitHub emails
 # the watchers and whoever last changed this schedule. When everything is
-# clean again, it closes the issue.
+# clean again, it closes the issue. Advisories muted in .github/security-mutes
+# don't count (the README's "Muting an advisory").
 #
 # Runs once a day at 02:07 Yukon time (09:07 UTC; Yukon is UTC-7 all year),
 # so an advisory published during the day (drupal.org's usually come out on
@@ -74,8 +75,10 @@ jobs:
           title="Security advisories on $BRANCH"
           number=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" \
             --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)
-          # The advisory IDs, to tell new findings from ones already reported.
-          ids=$(grep -oE '\b(SA-[A-Z]+-[0-9]{4}-[0-9A-Za-z_]+|PKSA-[0-9a-z-]+|GHSA-[0-9a-z-]+)\b' report.txt | sort -u | tr '\n' ' ' || true)
+          # The advisory IDs, to tell new findings from ones already reported
+          # (not the expired and muted lists at the end).
+          ids=$(sed -E '/^(Expired mutes|Muted) \(/,$d' report.txt |
+            grep -oE '\b(SA-[A-Z]+-[0-9]{4}-[0-9A-Za-z_]+|PKSA-[0-9a-z-]+|GHSA-[0-9a-z-]+)\b' | sort -u | tr '\n' ' ' || true)
           # The DRUPAL CORE column, not the legend under the table.
           if grep -qE '[0-9] INSECURE \(' report.txt; then ids="$ids core-insecure"; fi
           if grep -qE '[0-9] UNSUPPORTED ' report.txt; then ids="$ids core-unsupported"; fi

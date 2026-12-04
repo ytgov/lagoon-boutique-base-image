@@ -1,0 +1,10 @@
+# Security advisories the security audit (scripts/boutique.sh audit, the
+# Security audit workflow, update --security and security) doesn't count,
+# because we've decided not to fix them for now. One per line:
+#
+#   ADVISORY-ID  YYYY-MM-DD  why, and who decided
+#
+# The ID is as the audit prints it (SA-CONTRIB-2026-372, GHSA-..., PKSA-...).
+# The mute lasts through that date, then the advisory is reported again: keep
+# it to 90 days or less and review it then. Muted advisories are still listed
+# under "Muted". See the README's "Muting an advisory".
