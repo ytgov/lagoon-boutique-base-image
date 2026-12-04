@@ -55,7 +55,9 @@
 #                     included), and its Drupal core against drupal.org's
 #                     release history. Audits the lock committed on the
 #                     release branch on origin. Exits 1 when anything is
-#                     found. Changes nothing.
+#                     found, apart from advisories muted in the base's
+#                     .github/security-mutes (listed separately). Changes
+#                     nothing.
 #     --worktree      Audit the working trees' composer.lock instead.
 #     --details       List every advisory with its link.
 #     --no-fetch      Use what was last fetched.
@@ -69,8 +71,9 @@
 #                     drupal.org, runs the canary on the template's working
 #                     tree, and prints the commit command with a draft
 #                     message. Never commits.
-#     --security      Also update every package with an advisory, and core if
-#                     it's insecure; fail if any advisory remains.
+#     --security      Also update every package with an advisory (muted ones
+#                     aside), and core if it's insecure; fail if any unmuted
+#                     advisory remains.
 #     --no-canary     Skip the canary.
 #     -D, --dry-run   Show what would change.
 #   pr [base|template]
@@ -148,6 +151,7 @@ TEMPLATE_NAME=lagoon-boutique-template
 BASE_PACKAGE=ytgov/lagoon-boutique-base-image
 CONF_NAME=boutique-sites.conf
 FLAG_FILE=.github/canary-template-ref
+MUTE_FILE=.github/security-mutes
 
 # git must fail rather than wait for a password, a passphrase or an
 # unreachable host (internal GitLab sites off the YG network).
@@ -1338,6 +1342,40 @@ core_state() {
   esac
 }
 
+# Advisories muted in the base's $MUTE_FILE (working tree): one per line,
+# "ADVISORY-ID YYYY-MM-DD reason", muted through that date. Sets MUTES and
+# EXPIRED_MUTES to "ID<TAB>DATE<TAB>reason" lines; warns about bad lines.
+load_mutes() {
+  local file=$ROOT/$BASE_NAME/$MUTE_FILE today id until reason n=0
+  MUTES=
+  EXPIRED_MUTES=
+  [ -f "$file" ] || return 0
+  today=$(date -u +%Y-%m-%d)
+  while read -r id until reason || [ -n "$id" ]; do
+    n=$((n + 1))
+    case $id in ''|'#'*) continue ;; esac
+    if ! [[ $until =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || [ -z "$reason" ]; then
+      warn "$MUTE_FILE line $n: expected \"ADVISORY-ID YYYY-MM-DD reason\"; not muted"
+      continue
+    fi
+    if [[ $until < $today ]]; then
+      EXPIRED_MUTES="$EXPIRED_MUTES$id	$until	$reason
+"
+    else
+      MUTES="$MUTES$id	$until	$reason
+"
+    fi
+  done <"$file"
+}
+
+# The lines of audit_lock output $2 whose advisory (field 4) is muted ($1
+# "muted") or isn't ("open").
+mute_pick() {
+  printf '%s\n' "$2" | awk -F '\t' -v which="$1" '
+    NR == FNR { if ($1 != "") m[$1] = 1; next }
+    NF && (($4 in m) == (which == "muted"))' <(printf '%s\n' "$MUTES") -
+}
+
 # Formats `composer audit --format=json` (audit.json) against composer.lock
 # as package, version, dev?, advisory, criticality, summary, link.
 # shellcheck disable=SC2016  # PHP code, expanded by PHP
@@ -1369,7 +1407,10 @@ audit_lock() {
   printf '%s' "$AUDIT_PHP" >"$dir/format.php"
   token=$(gh auth token 2>/dev/null || true)
   [ -z "$token" ] || auth=(-e "COMPOSER_AUTH={\"github-oauth\":{\"github.com\":\"$token\"}}")
+  # composer.json's config.audit.ignore (Composer's own, for its update
+  # blocking) is dropped from the copy: only $MUTE_FILE mutes, with a date.
   docker run --rm "${auth[@]+"${auth[@]}"}" -v "$dir:/app" -w /app "$AUDIT_IMAGE" sh -c '
+    php -r '\''$j = json_decode(file_get_contents("composer.json")); if (isset($j->config->audit->ignore)) { unset($j->config->audit->ignore); file_put_contents("composer.json", json_encode($j, JSON_UNESCAPED_SLASHES)); }'\'' || exit 2
     composer audit --locked --format=json --abandoned=ignore --no-interaction >audit.json 2>audit.err
     [ -s audit.json ] || { cat audit.err >&2; exit 2; }
     php format.php' 2>>"$AUDIT_LOG"
@@ -1378,7 +1419,7 @@ audit_lock() {
 cmd_audit() {
   local worktree=0 nofetch=0 details=0 targets=() want line kind name dir remote branch found ref
   local work locked base state latest corecol rows='' findings='' n nrepo=0 nbad=0 out
-  local refhead='RELEASE BRANCH' core_legend=0
+  local refhead='RELEASE BRANCH' core_legend=0 muted mutedfind='' m id until reason hits
   while [ $# -gt 0 ]; do
     case $1 in
       --worktree) worktree=1; shift ;;
@@ -1413,6 +1454,7 @@ EOF
     done
   fi
 
+  load_mutes
   CORE_FEED=$(core_feed)
   [ -n "$CORE_FEED" ] || warn "couldn't read drupal.org's core release history; the DRUPAL CORE column is unknown"
   AUDIT_LOG=$(mktemp "${TMPDIR:-/tmp}/boutique-audit.XXXXXX")
@@ -1468,12 +1510,21 @@ EOF
       continue
     fi
     n=0
+    m=0
+    muted=$(mute_pick muted "$out")
+    out=$(mute_pick open "$out")
+    if [ -n "$muted" ]; then
+      m=$(printf '%s\n' "$muted" | wc -l | tr -d ' ')
+      mutedfind="$mutedfind$(printf '%s\n' "$muted" | sed "s/^/$name	/")
+"
+    fi
     if [ -n "$out" ]; then
       n=$(printf '%s\n' "$out" | wc -l | tr -d ' ')
       nbad=$((nbad + 1))
       findings="$findings$(printf '%s\n' "$out" | sed "s/^/$name	/")
 "
     fi
+    [ "$m" = 0 ] || n="$n ($m muted)"
     rows="$rows$name	$ref	${base:--}	$corecol	$n
 "
   done 3<<EOF
@@ -1530,6 +1581,33 @@ EOF
     [ "$details" = 1 ] || echo "  (--details lists every advisory with its link)"
   fi
 
+  # Expired mutes report their advisories above again; mutes whose
+  # advisory wasn't found can go (once no repository needs them).
+  if [ -n "$EXPIRED_MUTES" ]; then
+    echo
+    echo "Expired mutes (in $BASE_NAME/$MUTE_FILE; fix the advisory, or renew the mute):"
+    while IFS='	' read -r id until reason; do
+      [ -n "$id" ] || continue
+      printf '  %-26s expired %s: %s\n' "$id" "$until" "$reason"
+    done <<<"$EXPIRED_MUTES"
+  fi
+  if [ -n "$MUTES" ]; then
+    echo
+    echo "Muted (in $BASE_NAME/$MUTE_FILE; not counted above):"
+    while IFS='	' read -r id until reason; do
+      [ -n "$id" ] || continue
+      hits=$(printf '%s' "$mutedfind" | awk -F '\t' -v id="$id" '$5 == id { print $2 " " $3 "\t" $1 }')
+      if [ -n "$hits" ]; then
+        printf '  %-26s until %s  %s  in: %s\n' "$id" "$until" \
+          "$(cut -f 1 <<<"$hits" | sort -u | paste -sd , - | sed 's/,/, /g')" \
+          "$(cut -f 2 <<<"$hits" | sort -u | paste -sd , - | sed 's/,/, /g')"
+      else
+        printf '  %-26s until %s  not found in the repositories audited\n' "$id" "$until"
+      fi
+      printf '      %s\n' "$reason"
+    done <<<"$MUTES"
+  fi
+
   if [ "$core_legend" = 1 ]; then
     echo
     echo "DRUPAL CORE: INSECURE means drupal.org has a security release after this one; UNSUPPORTED, no"
@@ -1541,7 +1619,11 @@ EOF
   fi
   rm -f "$AUDIT_LOG"
   echo
-  echo "No advisories in $nrepo repositories."
+  if [ -n "$mutedfind" ]; then
+    echo "No advisories in $nrepo repositories, apart from the muted ones."
+  else
+    echo "No advisories in $nrepo repositories."
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -1611,7 +1693,7 @@ EOF
 cmd_update() {
   local security=0 canary=1 core=0 pkgs=() targets=() dir=$ROOT/$BASE_NAME x p
   local work before_ids after_ids fixed=() remaining before after changes='' corenew coreold
-  local state latest names=() subject out new majors=''
+  local state latest names=() subject out new majors='' muted
   while [ $# -gt 0 ]; do
     case $1 in
       core) core=1; shift ;;
@@ -1640,6 +1722,7 @@ cmd_update() {
     die "$WORK_BRANCH doesn't contain origin/$RELEASE_BRANCH and can't be fast-forwarded to it: sort that out first"
   fi
 
+  load_mutes
   CORE_FEED=$(core_feed)
   AUDIT_LOG=$(mktemp "${TMPDIR:-/tmp}/boutique-update.XXXXXX")
   work=$(mktemp -d "${TMPDIR:-/tmp}/boutique-update.XXXXXX")
@@ -1648,18 +1731,21 @@ cmd_update() {
   coreold=$(lock_version "$dir/composer.lock" drupal/core)
 
   # What's vulnerable now, to know what an update fixes (and, with
-  # --security, what to update).
+  # --security, what to update: not the muted ones).
   if ! before=$(audit_lock "$work/before"); then
     rm -rf "$work"
     die "composer audit failed (see $AUDIT_LOG)"
   fi
   before_ids=$(printf '%s\n' "$before" | awk -F '\t' 'NF { print $4 }' | sort -u)
+  muted=$(mute_pick muted "$before")
+  before=$(mute_pick open "$before")
+  [ -z "$muted" ] || info "muted in $MUTE_FILE: $(printf '%s\n' "$muted" | awk -F '\t' '{ print $1 " (" $4 ")" }' | sort -u | tr '\n' ' ' | sed 's/ $//')"
   read -r state latest <<<"$(core_state "$coreold")"
   info "Drupal core $coreold ($state${latest:+, latest $latest})"
   if [ -n "$before" ]; then
     info "advisories now: $(printf '%s\n' "$before" | awk -F '\t' 'NF { print $1 }' | sort -u | tr '\n' ' ' | sed 's/ $//')"
   else
-    pass "no advisories in composer.lock"
+    pass "no advisories in composer.lock${muted:+ apart from the muted ones}"
   fi
   if [ "$security" = 1 ]; then
     while IFS= read -r p; do
@@ -1708,7 +1794,7 @@ EOF
     (cd "$dir" && ddev mutagen sync >/dev/null 2>&1) || true
     rm -rf "$work"
     if grep -q 'because they are affected by security advisories' <<<"$out"; then
-      fail "Composer won't resolve against the insecure packages in composer.lock: run update --security first, or add --security to this update"
+      fail "Composer won't resolve against the insecure packages in composer.lock: run update --security first, or add --security to this update. For a muted advisory with no fixed release, add it to config.audit.ignore in composer.json too (see the README's \"Muting an advisory\")"
     elif grep -qi 'could not apply patch\|cannot apply patch' <<<"$out"; then
       fail "a patch no longer applies: see $AUDIT_LOG"
     else
@@ -1729,7 +1815,7 @@ EOF
   if [ -z "$changes" ]; then
     rm -rf "$work" "$AUDIT_LOG"
     pass "already up to date: composer.lock didn't change"
-    [ -z "$before" ] || { fail "advisories remain: $(printf '%s\n' "$before_ids" | tr '\n' ' ')"; exit 1; }
+    [ -z "$before" ] || { fail "advisories remain: $(printf '%s\n' "$before" | awk -F '\t' '{ print $4 }' | sort -u | tr '\n' ' ')"; exit 1; }
     return 0
   fi
   while IFS='	' read -r p x new; do
@@ -1760,6 +1846,7 @@ EOF
     after=
   fi
   after_ids=$(printf '%s\n' "$after" | awk -F '\t' 'NF { print $4 }' | sort -u)
+  after=$(mute_pick open "$after")
   while IFS= read -r x; do
     [ -n "$x" ] || continue
     grep -qxF "$x" <<<"$after_ids" || fixed+=("$x")
@@ -1771,11 +1858,11 @@ EOF
     out=$(printf '%s\n' "${fixed[@]}" | grep -vc '^SA-' || true)
     pass "fixes ${#fixed[@]} advisories${x:+: $x}${x:+$( [ "$out" = 0 ] || echo " and $out others")}"
   fi
-  if [ -n "$after_ids" ]; then
+  if [ -n "$after" ]; then
     remaining=$(printf '%s\n' "$after" | awk -F '\t' 'NF { print $1 " (" $4 ")" }' | sort -u | tr '\n' ' ')
     if [ "$security" = 1 ]; then fail "advisories remain: $remaining"; else warn "advisories remain: $remaining"; fi
   else
-    pass "no advisories in composer.lock"
+    pass "no advisories in composer.lock${muted:+ apart from the muted ones}"
   fi
   rm -rf "$work"
 
