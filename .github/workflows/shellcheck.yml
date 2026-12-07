@@ -5,13 +5,13 @@ name: Shellcheck
 # pinned by digest, like the actions; bump both together. Locally:
 #   docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0 scripts/*.sh
 
+# No paths filter: "shellcheck" is a required check, and a required check
+# that never starts blocks the pull request.
 on:
   push:
     branches: [ prod, 'prod[0-9]*' ]
-    paths: [ 'scripts/**', '.github/workflows/shellcheck.yml' ]
   pull_request:
     branches: [ prod, 'prod[0-9]*' ]
-    paths: [ 'scripts/**', '.github/workflows/shellcheck.yml' ]
 
 permissions:
   contents: read
