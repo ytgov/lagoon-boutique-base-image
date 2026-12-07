@@ -62,9 +62,10 @@ require other modules as needed.
 The repository is two things at once:
 
 - **A Composer package**, `ytgov/lagoon-boutique-base-image`. Its
-  `composer.json` requires Drupal core (`drupal/core-recommended`), Drush and
-  the standard contrib modules, and lists the standard patches under
-  `extra.patches`. A site requires this one package instead of core and the
+  `composer.json` requires Drupal core (`drupal/core-recommended`), Drush,
+  the standard contrib modules and YG's own standard modules (published on
+  Packagist, such as `ytgov/yg-drupal-feedback`), and lists the standard
+  patches under `extra.patches`. A site requires this one package instead of core and the
   modules.
 - **Three Docker images**, built from `Dockerfile.cli`, `Dockerfile.php` and
   `Dockerfile.nginx` on top of Lagoon's images and published to GitHub
@@ -412,7 +413,14 @@ Dependabot proposes these updates weekly; review them the same way.
 The base canary requires every base module to be enabled by the template, so
 the base and the template change together:
 
-1. Base: `ddev composer require drupal/<module>`.
+1. Base: `ddev composer require drupal/<module>`. A YG module lives in its own
+   public repository as a Composer package of type `drupal-module`, published
+   on Packagist (children read only their own `repositories`, so a package the
+   base requires must be on Packagist or drupal.org): `ddev composer require
+   ytgov/<package>`. The canary counts it as a base module by its
+   `extra.installer-name`, else the part of its name after the slash. If the
+   template has a custom copy of the module, delete it on the template branch
+   in step 2 (same machine name, so its configuration stays).
 2. Template: enable and configure the module on its working branch and push
    it (no pull request yet).
 3. Point the base canary at that branch: in the base pull request, add a file

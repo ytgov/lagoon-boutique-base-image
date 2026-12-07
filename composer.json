@@ -52,7 +52,8 @@
         "drupal/views_bulk_operations": "^4.2.0",
         "drupal/views_infinite_scroll": "^2.0.3",
         "drupal/webform": "^6.3.0-beta2",
-        "drush/drush": "^13"
+        "drush/drush": "^13",
+        "ytgov/yg-drupal-feedback": "^1.0"
     },
     "conflict": {
         "drupal/drupal": "*"

@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "e696cae279d1043ec9af7123a0903537",
+    "content-hash": "c58e95fe7e74acf93676f950937d3689",
     "packages": [
         {
             "name": "asm89/stack-cors",
@@ -10096,6 +10096,47 @@
             ],
             "time": "2026-11-24T12:48:40+00:00",
             "published-time": "2026-11-24T12:48:53+00:00"
+        },
+        {
+            "name": "ytgov/yg-drupal-feedback",
+            "version": "1.0.0",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/ytgov/yg-drupal-feedback.git",
+                "reference": "ed68bce6ba8a87f9d3bd432c6ed22e9c09e8f90e"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/ytgov/yg-drupal-feedback/zipball/ed68bce6ba8a87f9d3bd432c6ed22e9c09e8f90e",
+                "reference": "ed68bce6ba8a87f9d3bd432c6ed22e9c09e8f90e",
+                "shasum": ""
+            },
+            "require": {
+                "composer/installers": "^2.0",
+                "drupal/core": "^11.3"
+            },
+            "type": "drupal-module",
+            "extra": {
+                "installer-name": "yg_feedback"
+            },
+            "notification-url": "https://packagist.org/downloads/",
+            "license": [
+                "MIT"
+            ],
+            "description": "The Government of Yukon \"Feedback as a service\" link for Drupal, as a block.",
+            "homepage": "https://github.com/ytgov/yg-drupal-feedback",
+            "keywords": [
+                "Yukon",
+                "drupal",
+                "feedback"
+            ],
+            "support": {
+                "issues": "https://github.com/ytgov/yg-drupal-feedback/issues",
+                "security": "https://github.com/ytgov/yg-drupal-feedback/security/policy",
+                "source": "https://github.com/ytgov/yg-drupal-feedback"
+            },
+            "time": "2026-12-07T17:23:13+00:00",
+            "published-time": "2026-12-07T17:56:37+00:00"
         }
     ],
     "packages-dev": [
