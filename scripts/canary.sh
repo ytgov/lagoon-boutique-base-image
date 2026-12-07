@@ -278,11 +278,23 @@ foreach ($base['extra']['patches'] ?? [] as $patches) {
 PHP
 cat > .canary/base-modules.php <<'PHP'
 <?php
-// Prints the machine name of every drupal/* module the base requires.
+// Prints the machine name of every module the base requires: each drupal/*
+// package, plus any other package installed as a drupal-module (its
+// extra.installer-name, else the part of its name after the slash).
 $composer = json_decode(file_get_contents('.base-pkg/composer.json'), TRUE);
+$installed = json_decode(file_get_contents('vendor/composer/installed.json'), TRUE);
+$types = [];
+foreach ($installed['packages'] ?? $installed as $package) {
+  $types[$package['name']] = $package;
+}
 foreach (array_keys($composer['require']) as $package) {
-  if (strpos($package, 'drupal/') === 0 && strpos($package, 'drupal/core') !== 0) {
-    echo substr($package, 7), "\n";
+  if (strpos($package, 'drupal/') === 0) {
+    if (strpos($package, 'drupal/core') !== 0) {
+      echo substr($package, 7), "\n";
+    }
+  }
+  elseif (($types[$package]['type'] ?? '') === 'drupal-module') {
+    echo $types[$package]['extra']['installer-name'] ?? substr($package, strpos($package, '/') + 1), "\n";
   }
 }
 PHP
