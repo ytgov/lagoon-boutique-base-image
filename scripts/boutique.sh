@@ -82,7 +82,8 @@
 #                     into prodNN, or push to the PR already open. It must
 #                     contain prodNN (run sync first). Never force-pushes.
 #     --title TITLE   The PR's title (default: the commit's subject; needed
-#                     for several commits). A period is added if missing.
+#                     for several commits). On an open PR it replaces the
+#                     title. A period is added if missing.
 #     --watch         Wait for the required check (build-and-push or canary)
 #                     and say whether the PR is ready to merge.
 #     -D, --dry-run   Show what pr would do.
@@ -1904,9 +1905,16 @@ EOF
 # ---------------------------------------------------------------------------
 # pr
 
+# Prints "STATUS CONCLUSION" of the latest check run named NAME on commit
+# SHA (e.g. "in_progress " or "completed success"), or nothing if none.
+check_run_state() {
+  gh api "repos/$1/commits/$2/check-runs?check_name=$3&filter=latest" \
+    --jq '.check_runs[0] | select(. != null) | "\(.status) \(.conclusion // "")"' 2>/dev/null || true
+}
+
 cmd_pr() {
   local which=base title='' watch=0 dir name slug check count subjects number url existing
-  local i state review merge out
+  local i state review merge out sha
   while [ $# -gt 0 ]; do
     case $1 in
       base|template) which=$1; shift ;;
@@ -1961,7 +1969,10 @@ cmd_pr() {
     info "title: $title"
   else
     info "PR #${existing%% *} is already open; pushing updates it"
-    [ -z "$title" ] || warn "--title ignored: the PR already has a title"
+    if [ -n "$title" ]; then
+      case $title in *.) ;; *) title="$title." ;; esac
+      info "new title: $title"
+    fi
   fi
 
   if [ "$DRY_RUN" = 1 ]; then
@@ -1982,6 +1993,13 @@ cmd_pr() {
   fi
   if [ -n "$existing" ]; then
     number=${existing%% *} url=${existing#* }
+    if [ -n "$title" ]; then
+      if gh pr edit "$number" -R "$slug" --title "$title" >/dev/null 2>&1; then
+        pass "retitled PR #$number"
+      else
+        warn "couldn't retitle PR #$number"
+      fi
+    fi
   else
     url=$(gh pr create -R "$slug" -B "$RELEASE_BRANCH" -H "$WORK_BRANCH" -t "$title" -b "" 2>&1) ||
       die "gh pr create failed: $url"
@@ -1993,21 +2011,31 @@ cmd_pr() {
 
   if [ "$watch" = 1 ]; then
     step "Checks"
-    # The check run can take a moment to appear after a push.
+    # Follow the check on the commit just pushed, not the PR's checks: right
+    # after a push those can still be the previous head's, or none at all.
+    # The check run can take a moment to appear; then poll until it
+    # completes (up to an hour).
+    sha=$(git -C "$dir" rev-parse "$WORK_BRANCH")
+    state=''
     for _ in $(seq 1 24); do
-      out=$(gh pr checks "$number" -R "$slug" --json name --jq ".[] | select(.name == \"$check\") | .name" 2>/dev/null || true)
-      [ -n "$out" ] && break
+      state=$(check_run_state "$slug" "$sha" "$check")
+      [ -n "$state" ] && break
       sleep 5
     done
-    if [ -z "$out" ]; then
-      fail "no $check check on PR #$number after 2 minutes: see $url/checks"
+    if [ -z "$state" ]; then
+      fail "no $check check on ${sha:0:7} after 2 minutes: see $url/checks"
     else
-      info "waiting for $check"
-      if gh pr checks "$number" -R "$slug" --watch --fail-fast -i 20 >/dev/null 2>&1; then
-        pass "$check passed"
-      else
-        fail "$check failed or was cancelled: see $url/checks"
-      fi
+      info "waiting for $check on ${sha:0:7}"
+      for _ in $(seq 1 180); do
+        case $state in completed*) break ;; esac
+        sleep 20
+        state=$(check_run_state "$slug" "$sha" "$check")
+      done
+      case $state in
+        'completed success') pass "$check passed" ;;
+        completed*) fail "$check ${state#completed }: see $url/checks" ;;
+        *) fail "$check still ${state:-unknown} after an hour: see $url/checks" ;;
+      esac
     fi
     out=$(gh pr view "$number" -R "$slug" --json mergeStateStatus,reviewDecision \
       --jq '[.mergeStateStatus, (.reviewDecision // "")] | @tsv' 2>/dev/null || true)
