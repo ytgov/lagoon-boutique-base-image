@@ -64,7 +64,7 @@ The repository is two things at once:
 - **A Composer package**, `ytgov/lagoon-boutique-base-image`. Its
   `composer.json` requires Drupal core (`drupal/core-recommended`), Drush,
   the standard contrib modules and YG's own standard modules (published on
-  Packagist, such as `ytgov/yg-drupal-feedback`), and lists the standard
+  Packagist: `ytgov/yg-drupal-feedback` and `ytgov/myyukon-drupal-login`), and lists the standard
   patches under `extra.patches`. A site requires this one package instead of core and the
   modules.
 - **Three Docker images**, built from `Dockerfile.cli`, `Dockerfile.php` and
@@ -167,7 +167,7 @@ To move an existing Drupal 11 site onto the base:
    `.github/dependabot.yml` to get the same checks and update pull requests.
 
 Compare the site with the template (`settings.php`, `all.services.yml`, the
-`yg_login` module) to pick up the remaining standards.
+OpenID Connect settings) to pick up the remaining standards.
 
 ### Keeping a site up to date
 
