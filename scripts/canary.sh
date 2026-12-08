@@ -485,11 +485,11 @@ if [ -f config/sync/language.entity.fr.yml ]; then
   http_check "/fr${front%/}" 200
 fi
 http_check /admin/config 403
-# Password reset is off (the template's yg_login module): staff sign in with
+# Password reset is off (the base's myyukon_login module): staff sign in with
 # MyYukon, and a reset would let a mailbox give an account a password.
 http_check /user/password 403
 # The JSON login (on whenever the serialization module is) accepts a password
-# whatever the login form shows; yg_login turns it off. Where it's on, bogus
+# whatever the login form shows; myyukon_login turns it off. Where it's on, bogus
 # credentials get 400.
 got=$(curl -sk -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
   -d '{"name":"canary","pass":"canary"}' "$base_url/user/login?_format=json" || true)

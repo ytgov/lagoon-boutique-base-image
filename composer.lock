@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "c58e95fe7e74acf93676f950937d3689",
+    "content-hash": "215f278484ef951444fa121c46e4c281",
     "packages": [
         {
             "name": "asm89/stack-cors",
@@ -10096,6 +10096,49 @@
             ],
             "time": "2026-11-24T12:48:40+00:00",
             "published-time": "2026-11-24T12:48:53+00:00"
+        },
+        {
+            "name": "ytgov/myyukon-drupal-login",
+            "version": "1.0.0",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/ytgov/myyukon-drupal-login.git",
+                "reference": "98fdb21699922d2903fc55e7f01cc8e626856f6b"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/ytgov/myyukon-drupal-login/zipball/98fdb21699922d2903fc55e7f01cc8e626856f6b",
+                "reference": "98fdb21699922d2903fc55e7f01cc8e626856f6b",
+                "shasum": ""
+            },
+            "require": {
+                "composer/installers": "^2.0",
+                "drupal/core": "^11.3",
+                "drupal/openid_connect": "^3.0"
+            },
+            "type": "drupal-module",
+            "extra": {
+                "installer-name": "myyukon_login"
+            },
+            "notification-url": "https://packagist.org/downloads/",
+            "license": [
+                "MIT"
+            ],
+            "description": "MyYukon login standards for Government of Yukon Drupal sites: staff sign in with MyYukon only, with no password reset or JSON login.",
+            "homepage": "https://github.com/ytgov/myyukon-drupal-login",
+            "keywords": [
+                "OpenID Connect",
+                "Yukon",
+                "drupal",
+                "login"
+            ],
+            "support": {
+                "issues": "https://github.com/ytgov/myyukon-drupal-login/issues",
+                "security": "https://github.com/ytgov/myyukon-drupal-login/security/policy",
+                "source": "https://github.com/ytgov/myyukon-drupal-login"
+            },
+            "time": "2026-12-08T23:20:41+00:00",
+            "published-time": "2026-12-08T23:25:28+00:00"
         },
         {
             "name": "ytgov/yg-drupal-feedback",
