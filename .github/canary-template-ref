@@ -1,4 +1,0 @@
-# The template branch the base canary tests while a base change needs
-# template work that isn't merged yet. Remove this file in the next base
-# pull request once the template change is merged (scripts/boutique.sh flag clear).
-eservices/prepare-prod11
