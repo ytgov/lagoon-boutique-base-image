@@ -16,7 +16,7 @@
     },
     "require": {
         "ext-simplexml": "*",
-        "composer/installers": "^2.0.1",
+        "composer/installers": "^2.4.0",
         "cweagans/composer-patches": "^1.7.3",
         "drupal/addtoany": "^2.0.0",
         "drupal/admin_toolbar": "^3.3.0",
